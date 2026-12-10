@@ -24,12 +24,13 @@ even though the signaled reference is correct. Two observable signatures:
 2. Decoded position-3 frames match the **next** captured input better than
    their own input.
 
-The defect requires the Intel non-reference-frames workaround
-(`disable_d3d12_h264_encoder_non_reference_frames`, driver bug-list entry 463)
-to be active — it is by default on Intel GPUs. It does **not** reproduce on
-other vendors with the same Chromium configuration. It is **not a
-regression**: the behavior is present on all Intel platforms that support
-H.264 D3D12 encoding, regardless of the driver version.
+Related driver issue: the Intel D3D12 driver does not support marking a
+frame as *not used for reference* in H.264 encoding, so Chromium keeps
+**every** frame reference-marked — and the defect occurs in exactly that
+configuration (it does **not** reproduce when non-reference frames are
+used, nor on other vendors with the same Chromium configuration). It is
+**not a regression**: the behavior is present on all Intel platforms that
+support H.264 D3D12 encoding, regardless of the driver version.
 
 ## Run
 

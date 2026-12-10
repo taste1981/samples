@@ -246,8 +246,8 @@ function showResults(total) {
   const p3idc = chunkRefIdc.filter((_, i) => i % 4 === 3);
   const nonRef = p3idc.filter((v) => v === 0).length;
   log(`position 3 nal_ref_idc: ${p3idc.length - nonRef}/${p3idc.length} reference-marked` +
-      (nonRef === p3idc.length ? ' -> workaround NOT active (unexpected on Intel)' :
-       ' -> non-reference-frames workaround active'));
+      (nonRef === p3idc.length ? ' -> non-reference frames used (not the Intel configuration)' :
+       ' -> all frames reference-marked (Intel: driver does not support non-reference frames)'));
 
   let html = '<table><tr><th>position</th><th>layer</th><th>frames</th>' +
              '<th>PSNR vs own source</th><th>PSNR vs next source</th></tr>';
