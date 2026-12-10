@@ -28,8 +28,8 @@ The defect requires the Intel non-reference-frames workaround
 (`disable_d3d12_h264_encoder_non_reference_frames`, driver bug-list entry 463)
 to be active — it is by default on Intel GPUs. It does **not** reproduce on
 other vendors with the same Chromium configuration. It is **not a
-regression**: the behavior is present on all platforms that support H.264
-D3D12 encoding, regardless of the driver version.
+regression**: the behavior is present on all Intel platforms that support
+H.264 D3D12 encoding, regardless of the driver version.
 
 ## Run
 
