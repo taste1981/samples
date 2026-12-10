@@ -31,18 +31,25 @@ other vendors with the same Chromium configuration.
 
 ## Run
 
-1. Open Chrome (any recent build; Canary or Chromium) on a machine with an
-   Intel GPU that supports the D3D12 video encoder:
+1. The page is published at
+   <https://taste1981.github.io/samples/d3d12-l1t3-repro/h264_l1t3_repro.html> —
+   no download needed. Open it in Chrome (any recent build; Canary or
+   Chromium) on a machine with an Intel GPU that supports the D3D12 video
+   encoder:
 
    ```
-   chrome.exe --enable-features=D3D12VideoEncodeAcceleratorL1T3 h264_l1t3_repro.html
+   chrome.exe --enable-features=D3D12VideoEncodeAcceleratorL1T3 https://taste1981.github.io/samples/d3d12-l1t3-repro/h264_l1t3_repro.html
    ```
 
-   Without a camera, add `--use-fake-device-for-media-stream` (a
-   deterministic moving pattern; motion is required to expose the defect).
+   **Close all existing Chrome windows first** — including the background
+   process in the notification-area tray — otherwise the flag is silently
+   ignored and the page prints "no supported L1T3 H.264 config".
 
-2. Click **Start**, keep motion in front of the camera (or rely on the fake
-   device's pattern) and wait for the table.
+2. The run uses the device camera: allow the permission prompt, click
+   **Start**, and **wave your hands quickly in front of the camera for the
+   whole ~10-second run** — motion is required to expose the defect. If the
+   device has no camera, add `--use-fake-device-for-media-stream` (a
+   deterministic moving pattern is used instead).
 
 ## Expected results
 
