@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>D3D12 H.264 L1T3 last-T2 misprediction repro</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; max-width: 960px; margin: 24px auto; padding: 0 16px; }
+  h1 { font-size: 18px; }
+  .flags { background: #f4f4f4; border: 1px solid #ddd; padding: 8px 12px;
+           font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  table { border-collapse: collapse; margin: 10px 0; }
+  td, th { border: 1px solid #ccc; padding: 4px 12px; text-align: right; }
+  th { background: #f0f0f0; }
+  #log { white-space: pre-wrap; font-family: ui-monospace, Consolas, monospace; font-size: 12px;
+         background: #f8f8f8; border: 1px solid #ddd; padding: 8px; max-height: 220px; overflow: auto; }
+  #verdict { font-weight: bold; font-size: 15px; margin: 12px 0; }
+  .repro { color: #b00; }
+  .clean { color: #070; }
+  button, select { font-size: 15px; padding: 6px 12px; }
+  #dl { display: none; margin: 10px 0; }
+</style>
+</head>
+<body>
+<h1>D3D12 H.264 L1T3 &mdash; last-T2 misprediction reproduction</h1>
+<p>Launch Chrome with:</p>
+<div class="flags">--enable-features=D3D12VideoEncodeAcceleratorL1T3</div>
+<p>Optional: add <span class="flags">--use-fake-device-for-media-stream</span> for a
+deterministic moving pattern (no camera needed). The Intel workaround
+<code>disable_d3d12_h264_encoder_non_reference_frames</code> (entry 463) must be
+active &mdash; it is by default on Intel GPUs; the page verifies this.</p>
+
+<p>
+  Resolution: <select id="res"><option value="720p">1280x720</option><option value="1080p">1920x1080</option></select>
+  Frames: <select id="frames"><option value="300">300</option><option value="120">120</option><option value="60">60</option></select>
+  <button id="start">Start</button>
+</p>
+<p>During the run, keep motion in front of the camera (wave a hand) &mdash; the
+defect is only visible when consecutive inputs differ.</p>
+
+<div id="verdict"></div>
+<div id="qtable"></div>
+<div id="log"></div>
+<a id="dl" download>Download stream (for the bug report)</a>
+
+<script>
+'use strict';
+
+// ---------------------------------------------------------------------------
+// Encodes the camera with H.264 L1T3 (temporal pattern T0, T2, T1, T2) and
+// decodes the result in-page. For each decoded frame it scores the luma PSNR
+// against its own source frame and the two neighboring source frames.
+//
+// Affected Intel drivers mis-predict the last T2 of each 4-frame group (frame
+// index % 4 == 3, which must be predicted from the T1): the decoded frame
+// matches the NEXT source frame better than its own, and its quality collapses
+// under motion. Healthy encoders score position 3 like the other positions.
+// ---------------------------------------------------------------------------
+
+let config = null;   // chosen VideoEncoderConfig (set by run())
+let settings = null; // camera track settings (set by run())
+
+const logEl = document.getElementById('log');
+const logLines = [];
+function log(s) {
+  logLines.push(s);
+  logEl.textContent = logLines.join('\n');
+  console.log(s);
+}
+
+// --- half-res luma PSNR helpers -------------------------------------------
+
+function lumaHalf(data, w, h) {
+  const out = new Float32Array(Math.ceil(w / 2) * Math.ceil(h / 2));
+  let o = 0;
+  for (let y = 0; y + 1 < h; y += 2) {
+    for (let x = 0; x + 1 < w; x += 2) {
+      let s = 0;
+      for (let dy = 0; dy < 2; dy++) {
+        const row = (y + dy) * w * 4;
+        for (let dx = 0; dx < 2; dx++) {
+          const p = row + (x + dx) * 4;
+          s += 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+        }
+      }
+      out[o++] = s / 4;
+    }
+  }
+  return out;
+}
+function psnrLuma(a, b) {
+  let se = 0;
+  for (let i = 0; i < a.length; i++) {
+    const d = a[i] - b[i];
+    se += d * d;
+  }
+  const mse = se / a.length;
+  return mse > 0 ? 10 * Math.log10(255 * 255 / mse) : 99;
+}
+
+// nal_ref_idc of the first VCL NAL in an Annex B chunk: > 0 means the frame
+// is reference-marked (the Intel non-reference-frames workaround is active).
+function firstVclRefIdc(u8) {
+  let i = 0;
+  while (i + 4 <= u8.length) {
+    if (u8[i] !== 0) { i++; continue; }
+    let off;
+    if (u8[i + 1] === 0 && u8[i + 2] === 1) off = 3;
+    else if (u8[i + 1] === 0 && u8[i + 2] === 0 && u8[i + 3] === 1) off = 4;
+    else { i++; continue; }
+    const nt = u8[i + off] & 0x1f;
+    if (nt === 1 || nt === 5) return (u8[i + off] >> 5) & 3;
+    i += off + 1;
+  }
+  return -1;
+}
+
+// --- run -------------------------------------------------------------------
+
+const chunks = [];               // encoded Annex B chunks, in order
+const chunkRefIdc = [];          // nal_ref_idc per chunk
+const srcLuma = new Map();       // frame idx -> half-res luma
+const pendingDec = [];           // decoded frames waiting for their src k+1
+const results = [];              // {i, own, prev, next}
+const posOwn = [[], [], [], []];
+const posNext = [[], [], [], []];
+
+function finalizePending(force) {
+  while (pendingDec.length) {
+    const e = pendingDec[0];
+    if (!force && e.i + 1 >= srcLuma.size) break;
+    const s0 = srcLuma.get(e.i - 1), s1 = srcLuma.get(e.i), s2 = srcLuma.get(e.i + 1);
+    if (!s1) { pendingDec.shift(); continue; }
+    const own = psnrLuma(e.luma, s1);
+    const prev = s0 ? psnrLuma(e.luma, s0) : null;
+    const next = s2 ? psnrLuma(e.luma, s2) : null;
+    results.push({ i: e.i, own, prev, next });
+    posOwn[e.i % 4].push(own);
+    if (next !== null) posNext[e.i % 4].push(next);
+    pendingDec.shift();
+    for (const k of srcLuma.keys()) if (k < e.i - 1) srcLuma.delete(k);
+  }
+}
+
+async function run() {
+  const res = document.getElementById('res').value;
+  const nFrames = Number(document.getElementById('frames').value);
+  const W = res === '1080p' ? 1920 : 1280;
+  const H = res === '1080p' ? 1080 : 720;
+  const BITRATE = res === '1080p' ? 8000000 : 4000000;
+  const FPS = 30;
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: { width: { ideal: W }, height: { ideal: H }, frameRate: { ideal: FPS } },
+  });
+  const track = stream.getVideoTracks()[0];
+  settings = track.getSettings();
+  const capW = Math.max(16, (settings.width || W) & ~1);
+  const capH = Math.max(16, (settings.height || H) & ~1);
+  log(`camera: ${capW}x${capH} @ ${settings.frameRate || '?'} fps`);
+
+  // H.264 High profile, L1T3, Annex B output.
+  for (const codec of ['avc1.640028', 'avc1.42E01E']) {
+    const c = {
+      codec, width: capW, height: capH, bitrate: BITRATE, framerate: FPS,
+      latencyMode: 'quality', scalabilityMode: 'L1T3',
+      avc: { format: 'annexb' },
+    };
+    try {
+      if ((await VideoEncoder.isConfigSupported(c)).supported) { config = c; break; }
+    } catch {}
+  }
+  if (!config) {
+    log('ERROR: no supported L1T3 H.264 config. Was the page launched with');
+    log('  --enable-features=D3D12VideoEncodeAcceleratorL1T3 ?');
+    track.stop();
+    return;
+  }
+  log(`encoder: ${config.codec} L1T3 annexb ${capW}x${capH} @ ${BITRATE} bps`);
+
+  let decodedCount = 0;
+  const decCanvas = new OffscreenCanvas(capW, capH);
+  const decCtx = decCanvas.getContext('2d', { willReadFrequently: true });
+  const decoder = new VideoDecoder({
+    output: (frame) => {
+      try {
+        decCtx.drawImage(frame, 0, 0);
+        const img = decCtx.getImageData(0, 0, capW, capH);
+        pendingDec.push({ i: decodedCount, luma: lumaHalf(img.data, capW, capH) });
+        decodedCount++;
+        finalizePending(false);
+      } catch (e) {
+        log('decode error: ' + (e?.message || e));
+      } finally {
+        frame.close();
+      }
+    },
+    error: (e) => log('decoder error: ' + (e?.message || e)),
+  });
+  decoder.configure({ codec: config.codec });
+
+  const encoder = new VideoEncoder({
+    output: (chunk) => {
+      const bytes = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(bytes);
+      chunks.push(bytes);
+      chunkRefIdc.push(firstVclRefIdc(bytes));
+      if (decoder.state === 'configured') decoder.decode(chunk);
+    },
+    error: (e) => log('encoder error: ' + (e?.message || e)),
+  });
+  encoder.configure(config);
+
+  const processor = new MediaStreamTrackProcessor({ track });
+  const reader = processor.readable.getReader();
+  const srcCanvas = new OffscreenCanvas(capW, capH);
+  const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
+  let idx = 0;
+  const waitDequeue = () => new Promise((r) => {
+    const h = () => { encoder.removeEventListener('dequeue', h); r(); };
+    encoder.addEventListener('dequeue', h);
+  });
+  for (; idx < nFrames; idx++) {
+    const { value: frame, done } = await reader.read();
+    if (done) break;
+    srcCtx.drawImage(frame, 0, 0);
+    const img = srcCtx.getImageData(0, 0, capW, capH);
+    srcLuma.set(idx, lumaHalf(img.data, capW, capH));
+    encoder.encode(frame, { keyFrame: idx === 0 });
+    frame.close();
+    while (encoder.encodeQueueSize > 4) await waitDequeue();
+    if (idx % 60 === 0) log(`encoded ${idx}/${nFrames}`);
+  }
+  await encoder.flush();
+  await decoder.flush();
+  track.stop();
+  finalizePending(true);
+  showResults(idx);
+}
+
+function mean(a) { return a.length ? a.reduce((s, v) => s + v, 0) / a.length : 0; }
+
+function showResults(total) {
+  log(`done: ${chunks.length} frames, ${chunks.reduce((s, c) => s + c.length, 0)} bytes`);
+
+  // Workaround check: on Intel, all frames are reference-marked (entry 463).
+  const p3idc = chunkRefIdc.filter((_, i) => i % 4 === 3);
+  const nonRef = p3idc.filter((v) => v === 0).length;
+  log(`position 3 nal_ref_idc: ${p3idc.length - nonRef}/${p3idc.length} reference-marked` +
+      (nonRef === p3idc.length ? ' -> workaround NOT active (unexpected on Intel)' :
+       ' -> non-reference-frames workaround active'));
+
+  let html = '<table><tr><th>position</th><th>layer</th><th>frames</th>' +
+             '<th>PSNR vs own source</th><th>PSNR vs next source</th></tr>';
+  const names = ['T0', 'T2', 'T1', 'T2'];
+  for (let p = 0; p < 4; p++) {
+    html += `<tr><td>${p}</td><td>${names[p]}</td><td>${posOwn[p].length}</td>` +
+            `<td>${mean(posOwn[p]).toFixed(1)} dB</td>` +
+            `<td>${mean(posNext[p]).toFixed(1)} dB</td></tr>`;
+  }
+  document.getElementById('qtable').innerHTML = html + '</table>';
+
+  const v = document.getElementById('verdict');
+  const p3 = results.filter((r) => r.i % 4 === 3);
+  const nextWins = p3.filter((r) => r.next !== null && r.next > r.own + 3).length;
+  const gap = mean(posOwn[3]) - mean(posOwn[0]);
+  if (p3.length && (nextWins >= 3 || gap < -4)) {
+    v.textContent = `BUG REPRODUCED: ${nextWins} position-3 frames decode closer to the ` +
+      `NEXT input than their own; position 3 is ${(-gap).toFixed(1)} dB below position 0. ` +
+      `The last T2 of each L1T3 group is predicted from the wrong reference picture.`;
+    v.className = 'repro';
+  } else {
+    v.textContent = `Not reproduced on this configuration (position-3 gap ${gap.toFixed(1)} dB, ` +
+      `${nextWins} wrong-reference frames).`;
+    v.className = 'clean';
+  }
+
+  // Stream download for the bug report.
+  const bytes = new Uint8Array(chunks.reduce((s, c) => s + c.length, 0));
+  let o = 0;
+  for (const c of chunks) { bytes.set(c, o); o += c.length; }
+  const meta = JSON.stringify({
+    chrome: navigator.userAgent,
+    config,
+    camera: settings ?? null,
+    frames: results,
+    streamBytes: bytes.length,
+  }, null, 2);
+  const blob = new Blob([bytes]);
+  const dl = document.getElementById('dl');
+  dl.href = URL.createObjectURL(blob);
+  dl.download = 'h264_l1t3_repro.h264';
+  dl.style.display = 'inline-block';
+  dl.textContent = `Download stream (${(bytes.length / 1048576).toFixed(1)} MB) + copy this JSON:`;
+  console.log(meta);
+}
+
+document.getElementById('start').addEventListener('click', () =>
+  run().catch((e) => log('fatal: ' + (e?.message || e))));
+</script>
+</body>
+</html>
