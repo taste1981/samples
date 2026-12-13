@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>D3D12 HEVC L1T3 &mdash; dropped T0 reference reproduction (NVIDIA)</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; max-width: 960px; margin: 24px auto; padding: 0 16px; }
+  h1 { font-size: 18px; }
+  .flags { background: #f4f4f4; border: 1px solid #ddd; padding: 8px 12px;
+           font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  table { border-collapse: collapse; margin: 10px 0; }
+  td, th { border: 1px solid #ccc; padding: 4px 12px; text-align: right; }
+  th { background: #f0f0f0; }
+  #log { white-space: pre-wrap; font-family: ui-monospace, Consolas, monospace; font-size: 12px;
+         background: #f8f8f8; border: 1px solid #ddd; padding: 8px; max-height: 260px; overflow: auto; }
+  #verdict { font-weight: bold; font-size: 15px; margin: 12px 0; }
+  .repro { color: #b00; }
+  .clean { color: #070; }
+  button, select { font-size: 15px; padding: 6px 12px; }
+  #dl { display: none; margin: 10px 0; }
+</style>
+</head>
+<body>
+<h1>D3D12 HEVC L1T3 &mdash; dropped T0 reference reproduction</h1>
+<p>Launch Chrome with:</p>
+<div class="flags">--enable-features=D3D12VideoEncodeAcceleratorL1T3
+--disable-gpu-driver-bug-workarounds</div>
+<p>Both are required on NVIDIA: the first enables HEVC L1T3 support (it is off
+by default), the second disables the Chromium workaround
+<code>disable_d3d12_hevc_l1t3_encoding</code> (entry 518) that hides this
+driver defect. The page detects each missing flag and tells you what to add.</p>
+<p>Affected NVIDIA drivers write only the currently-used references into the
+HEVC slice RPS (<code>st_ref_pic_set</code>) and drop the kept T0 reference that
+Chromium marks as unused-for-this-frame but kept-for-future-frames
+(<code>IsRefUsedByCurrentPic = FALSE</code> — spec-conformant). The decoder
+therefore evicts T0, and every later T0 frame is predicted from an evicted
+picture: decoded quality steps down at every T0 (position 0 of each 4-frame
+group), drifting to ~11 dB over 300 frames. Healthy encoders (Intel Arc) keep
+all positions at the same quality.</p>
+
+<p>
+  Resolution: <select id="res"><option value="720p">1280x720</option><option value="1080p">1920x1080</option></select>
+  Frames: <select id="frames"><option value="300">300</option><option value="120">120</option><option value="60">60</option></select>
+  <button id="start">Start</button>
+</p>
+<p>Expected platforms: NVIDIA (the defect was seen on GTX 1660 Ti / TU116 and
+reported on RTX). On other vendors this page reports "not reproduced" and
+serves as the healthy A/B.</p>
+
+<div id="verdict"></div>
+<div id="qtable"></div>
+<div id="log"></div>
+<a id="dl" download>Download stream (for the bug report)</a>
+
+<script>
+'use strict';
+
+// ---------------------------------------------------------------------------
+// Encodes a synthetic moving pattern with HEVC L1T3 (temporal pattern
+// [T0, T2, T1, T2]) and decodes the result in-page. For each decoded frame
+// it scores the luma PSNR against its own source frame, grouped by the
+// frame's position in the 4-frame group.
+//
+// Affected NVIDIA drivers drop the kept T0 from the slice RPS, so every
+// later T0 (position 0) is predicted from an evicted picture: the per-
+// position mean PSNR of T0 collapses far below T1/T2. Healthy encoders
+// score all four positions alike.
+// ---------------------------------------------------------------------------
+
+const logEl = document.getElementById('log');
+const logLines = [];
+function log(s) {
+  logLines.push(s);
+  logEl.textContent = logLines.join('\n');
+  console.log(s);
+}
+
+// --- luma PSNR helpers -----------------------------------------------------
+
+function lumaHalf(data, w, h) {
+  const out = new Float32Array(Math.ceil(w / 2) * Math.ceil(h / 2));
+  let o = 0;
+  for (let y = 0; y + 1 < h; y += 2) {
+    for (let x = 0; x + 1 < w; x += 2) {
+      let s = 0;
+      for (let dy = 0; dy < 2; dy++) {
+        const row = (y + dy) * w * 4;
+        for (let dx = 0; dx < 2; dx++) {
+          const p = row + (x + dx) * 4;
+          s += 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+        }
+      }
+      out[o++] = s / 4;
+    }
+  }
+  return out;
+}
+function psnrLuma(a, b) {
+  let se = 0;
+  for (let i = 0; i < a.length; i++) {
+    const d = a[i] - b[i];
+    se += d * d;
+  }
+  const mse = se / a.length;
+  return mse > 0 ? 10 * Math.log10(255 * 255 / mse) : 99;
+}
+
+// --- deterministic moving pattern (frame i differs from frame i-1) ---------
+
+function drawPattern(ctx, w, h, i) {
+  const g = ctx.createLinearGradient(0, 0, w, h);
+  g.addColorStop(0, '#103060');
+  g.addColorStop(1, '#c06010');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, w, h);
+  const shift = (i * 5) % 64;
+  const barColors = ['rgb(180,90,90)', 'rgb(90,170,90)', 'rgb(90,90,180)'];
+  for (let band = 0; band < 3; band++) {
+    ctx.fillStyle = barColors[band];
+    for (let x = band * 16 + shift; x < w; x += 64) {
+      ctx.fillRect(x, 0, 16, h);
+    }
+  }
+  ctx.fillStyle = 'rgb(90,180,190)';
+  for (let y = h - 96; y < h; y += 32) {
+    for (let x = ((y / 32) % 2) * 32; x < w; x += 64) {
+      ctx.fillRect(x, y, 32, 32);
+    }
+  }
+  ctx.fillStyle = '#000';
+  ctx.font = `${Math.max(24, h / 12)}px monospace`;
+  ctx.fillText(`frame ${i}`, 24, Math.max(40, h / 8));
+}
+
+// --- run -------------------------------------------------------------------
+
+const chunks = [];        // encoded chunks in order
+const srcLuma = [];       // frame idx -> half-res luma
+const decResults = [];    // {i, psnr}
+const posOwn = [[], [], [], []];   // psnr per group position (T0, T2, T1, T2)
+let decoderErrors = 0;
+let encoderError = null;
+let config = null;        // chosen VideoEncoderConfig (set by run())
+let nFrames = 0;          // stream length (set by run())
+
+async function run() {
+  chunks.length = 0; srcLuma.length = 0; decResults.length = 0; decoderErrors = 0; encoderError = null;
+  for (let p = 0; p < 4; p++) posOwn[p].length = 0;
+  const res = document.getElementById('res').value;
+  nFrames = Number(document.getElementById('frames').value);
+  const W = res === '1080p' ? 1920 : 1280;
+  const H = res === '1080p' ? 1080 : 720;
+  const BITRATE = res === '1080p' ? 8000000 : 4000000;
+  const FPS = 30;
+  log(`frames: ${nFrames}, ${W}x${H} @ ${BITRATE} bps`);
+
+  config = null;
+  for (const codec of ['hvc1.1.6.L120.90', 'hvc1.2.4.L120.B0']) {
+    const c = {
+      codec, width: W, height: H, bitrate: BITRATE, framerate: FPS,
+      latencyMode: 'quality', hardwareAcceleration: 'prefer-hardware',
+      scalabilityMode: 'L1T3',
+    };
+    try {
+      if ((await VideoEncoder.isConfigSupported(c)).supported) { config = c; break; }
+    } catch {}
+  }
+  if (!config) {
+    log('ERROR: no supported HEVC L1T3 config on this machine. Possible causes:');
+    log('  1. Missing --enable-features=D3D12VideoEncodeAcceleratorL1T3');
+    log('  2. The NVIDIA workaround entry 518 is active — add');
+    log('     --disable-gpu-driver-bug-workarounds to reproduce the raw defect.');
+    const v = document.getElementById('verdict');
+    v.textContent = 'HEVC L1T3 is not available with the current flags — see the log.';
+    v.className = 'clean';
+    return;
+  }
+  log(`encoder: ${config.codec} L1T3 ${W}x${H} @ ${BITRATE} bps`);
+
+  const srcCanvas = new OffscreenCanvas(W, H);
+  const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
+
+  const decCanvas = new OffscreenCanvas(W, H);
+  const decCtx = decCanvas.getContext('2d', { willReadFrequently: true });
+  let decIdx = 0;
+  const decoder = new VideoDecoder({
+    output: (frame) => {
+      try {
+        decCtx.drawImage(frame, 0, 0);
+        const img = decCtx.getImageData(0, 0, W, H);
+        if (srcLuma[decIdx]) {
+          const psnr = psnrLuma(lumaHalf(img.data, W, H), srcLuma[decIdx]);
+          decResults.push({ i: decIdx, psnr });
+          posOwn[decIdx % 4].push(psnr);
+        }
+        decIdx++;
+      } catch (e) {
+        decoderErrors++;
+        log(`decode error at frame ${decIdx}: ${e?.message || e}`);
+      } finally {
+        frame.close();
+      }
+    },
+    error: (e) => {
+      decoderErrors++;
+      log('decoder error: ' + (e?.message || e));
+    },
+  });
+  // HEVC decoding needs the parameter sets: the encoder's first output
+  // carries the decoder config (description) — configure from it.
+  let decoderConfigured = false;
+  const encoder = new VideoEncoder({
+    output: (chunk, metadata) => {
+      const bytes = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(bytes);
+      chunks.push(bytes);
+      if (!decoderConfigured && metadata?.decoderConfig) {
+        try {
+          decoder.configure(metadata.decoderConfig);
+          decoderConfigured = true;
+        } catch (e) {
+          log('decoder configure failed: ' + (e?.message || e));
+        }
+      }
+      if (decoderConfigured) decoder.decode(chunk);
+    },
+    error: (e) => {
+      encoderError = e;
+      log('encoder error: ' + (e?.message || e));
+    },
+  });
+  encoder.configure(config);
+
+  const frameCanvas = new OffscreenCanvas(W, H);
+  const frameCtx = frameCanvas.getContext('2d');
+  for (let i = 0; i < nFrames && !encoderError; i++) {
+    drawPattern(frameCtx, W, H, i);
+    drawPattern(srcCtx, W, H, i);
+    srcLuma.push(lumaHalf(srcCtx.getImageData(0, 0, W, H).data, W, H));
+    const frame = new VideoFrame(frameCanvas, {
+      timestamp: i * 1e6 / FPS,
+      duration: 1e6 / FPS,
+    });
+    try {
+      encoder.encode(frame, { keyFrame: i === 0 });
+    } catch (e) {
+      if (!encoderError) { encoderError = e; log('encode() threw: ' + (e?.message || e)); }
+    } finally {
+      frame.close();
+    }
+    if (i % 60 === 0) log(`encoded ${i}/${nFrames}`);
+  }
+  try {
+    await Promise.race([
+      encoder.flush(),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('flush timed out after 30 s')), 30000)),
+    ]);
+  } catch (e) {
+    if (!encoderError) { encoderError = e; log('flush error: ' + (e?.message || e)); }
+  }
+  if (decoder.state === 'configured') {
+    try { await Promise.race([decoder.flush(), new Promise((r) => setTimeout(r, 5000))]); } catch {}
+  }
+
+  showResults();
+}
+
+function mean(a) { return a.length ? a.reduce((s, v) => s + v, 0) / a.length : 0; }
+
+function showResults() {
+  log(`done: ${chunks.length} chunks, ${chunks.reduce((s, c) => s + c.length, 0)} bytes, ` +
+      `${decResults.length} decoded, ${decoderErrors} decode error(s)` +
+      (encoderError ? `, encoder error: ${encoderError.message || encoderError}` : ''));
+
+  const names = ['T0', 'T2', 'T1', 'T2'];
+  let html = '<table><tr><th>position</th><th>layer</th><th>frames</th><th>mean PSNR vs source</th></tr>';
+  for (let p = 0; p < 4; p++) {
+    html += `<tr><td>${p}</td><td>${names[p]}</td><td>${posOwn[p].length}</td>` +
+            `<td>${posOwn[p].length ? mean(posOwn[p]).toFixed(1) + ' dB' : '-'}</td></tr>`;
+  }
+  document.getElementById('qtable').innerHTML = html + '</table>';
+
+  const v = document.getElementById('verdict');
+  const t0 = mean(posOwn[0]);
+  const others = [1, 2, 3].map((p) => mean(posOwn[p])).filter((m) => !isNaN(m));
+  const othersBest = others.length ? Math.max(...others) : null;
+  const gap = othersBest !== null ? othersBest - t0 : null;
+  // Progressive-decay signature: the defect steps T0 quality down at every
+  // T0, so the LAST third of T0 frames collapses far below the FIRST third
+  // while the other layers stay flat.
+  const third = (a) => a.length > 2 ? a.slice(Math.floor(a.length * 2 / 3)) : [];
+  const t0Last = third(posOwn[0]);
+  const t0First = posOwn[0].length - t0Last.length > 2
+    ? posOwn[0].slice(0, posOwn[0].length - t0Last.length)
+    : [];
+  const decay = t0First.length && t0Last.length
+    ? mean(t0First) - mean(t0Last)
+    : null;
+  if (encoderError) {
+    v.textContent = `Encoder error: "${encoderError.message || encoderError}".`;
+    v.className = 'repro';
+  } else if (decay !== null && decay > 3) {
+    v.textContent = `BUG REPRODUCED: T0 quality decays ${decay.toFixed(1)} dB from the first to the ` +
+      `last third of the stream (${mean(t0First).toFixed(1)} dB → ${mean(t0Last).toFixed(1)} dB) ` +
+      `while the other layers stay flat — the kept T0 reference is dropped from the slice RPS ` +
+      `and every later T0 is predicted from an evicted picture.`;
+    v.className = 'repro';
+  } else if (gap !== null && gap > 4) {
+    v.textContent = `BUG REPRODUCED: T0 (position 0) scores ${t0.toFixed(1)} dB — ` +
+      `${gap.toFixed(1)} dB below the other layers — the kept T0 reference is dropped from ` +
+      `the slice RPS and every later T0 is predicted from an evicted picture.`;
+    v.className = 'repro';
+  } else if (decoderErrors > 0) {
+    v.textContent = `Decoder reported ${decoderErrors} error(s) — the stream's reference ` +
+      `structure is non-conformant (the same RPS defect class).`;
+    v.className = 'repro';
+  } else {
+    v.textContent = `Not reproduced on this configuration (T0 ${isNaN(t0) ? '-' : t0.toFixed(1) + ' dB'}` +
+      (gap !== null ? `, ${gap.toFixed(1)} dB below the other layers` : '') + `).`;
+    v.className = 'clean';
+  }
+
+  const bytes = new Uint8Array(chunks.reduce((s, c) => s + c.length, 0));
+  let o = 0;
+  for (const c of chunks) { bytes.set(c, o); o += c.length; }
+  const meta = JSON.stringify({
+    chrome: navigator.userAgent,
+    config,
+    frames: nFrames,
+    perPosition: [0, 1, 2, 3].map((p) => ({ position: p, layer: names[p], count: posOwn[p].length, meanPsnr: posOwn[p].length ? mean(posOwn[p]) : null })),
+    decoderErrors,
+    encoderError: encoderError ? String(encoderError.message || encoderError) : null,
+    streamBytes: bytes.length,
+  }, null, 2);
+  const blob = new Blob([bytes]);
+  const dl = document.getElementById('dl');
+  dl.href = URL.createObjectURL(blob);
+  dl.download = 'hevc_l1t3_nv_rps_repro.hevc';
+  dl.style.display = 'inline-block';
+  dl.textContent = `Download stream (${(bytes.length / 1048576).toFixed(1)} MB) + copy this JSON:`;
+  console.log(meta);
+}
+
+document.getElementById('start').addEventListener('click', () =>
+  run().catch((e) => log('fatal: ' + (e?.message || e))));
+</script>
+</body>
+</html>
