@@ -34,15 +34,18 @@ which was refreshed by the previous keyframe's all-slot refresh but was not the
 keyframe's own update slot: the encode completes, but the frame is predicted from
 the wrong picture (garbage quality), and the driver writes broken output metadata
 (subregions = 0) that Chromium reports as error 13. Longer random patterns
-escalate to hard encode failures. Healthy encoders reproduce the source frame
-exactly (a reference to the keyframe is a perfect reference).</p>
+escalate to hard encode failures. The page proves the defect with an A/B: the
+same two frames are encoded twice — once with the safe reference (the keyframe's
+own update slot) and once with the affected reference (any other slot, which
+holds the same keyframe picture). A correct encoder scores the two identically;
+the affected driver collapses the second one.</p>
 
 <p>
   Resolution: <select id="res"><option value="720p">1280x720</option><option value="1080p">1920x1080</option></select>
   Preset:
   <select id="preset">
-    <option value="intel-2f-4slot">minimal: keyframe + 1 frame (4-slot plan)</option>
-    <option value="intel-2f-7slot">keyframe + 1 frame (7-slot plan)</option>
+    <option value="intel-2f-4slot">minimal: keyframe + 1 frame (4-slot plan, with A/B control)</option>
+    <option value="intel-2f-7slot">keyframe + 1 frame (7-slot plan, with A/B control)</option>
     <option value="intel-8f-4slot">8-frame random plan (hard-failure repro)</option>
   </select>
   <button id="start">Start</button>
@@ -63,10 +66,12 @@ On other vendors this page reports "not reproduced".</p>
 //   frame 0: keyframe, no references, update slot 0
 //   frame 1: inter frame referencing slots OTHER than 0 (all of which hold the
 //            keyframe picture after its 0xFF refresh), update a third slot
-// The 8-frame preset extends the plan with the random-phase requests that
+// The 2-frame presets then re-encode the SAME two source frames with the safe
+// reference (slot 0, the keyframe's own update slot) as the A/B control. The
+// 8-frame preset extends the plan with the random-phase requests that
 // escalate the defect into a hard encode failure.
-// Each encoded frame is decoded in-page and scored (luma PSNR) against its own
-// source pattern; the inter frame must reproduce the source exactly.
+// Each encoded frame is decoded in-page and scored (luma PSNR) against its
+// own source pattern and the previous source pattern.
 // ---------------------------------------------------------------------------
 
 const PRESETS = {
@@ -92,6 +97,13 @@ const PRESETS = {
     { key: false, refs: [2, 3],    update: 1 },
   ] },
 };
+
+// The A/B control: identical frames, safe reference (the keyframe's update
+// slot), different update slot.
+const CONTROL = { slots: 4, frames: [
+  { key: true,  refs: [],  update: 0 },
+  { key: false, refs: [0], update: 1 },
+] };
 
 const logEl = document.getElementById('log');
 const logLines = [];
@@ -161,13 +173,7 @@ function drawPattern(ctx, w, h, i) {
   ctx.fillText(`frame ${i}`, 24, Math.max(40, h / 8));
 }
 
-// --- run -------------------------------------------------------------------
-
-const chunks = [];        // encoded chunks in order
-const srcLuma = [];       // frame idx -> half-res luma
-const decResults = [];    // {i, own, prev}
-let encoderError = null;
-let config = null;        // chosen VideoEncoderConfig (set by run())
+// --- one encode+decode pass over a plan -----------------------------------
 
 async function settleBuffers(encoder) {
   // The real buffer count arrives asynchronously (encoder-info callback,
@@ -191,18 +197,118 @@ async function settleBuffers(encoder) {
   return buffers;
 }
 
+// Encodes `plan.frames` through the manual reference API and decodes the
+// result in-page. Returns { chunks, results: [{i, own, prev}], error,
+// bufferCount }. Shared source-luma capture keyed by frame index.
+async function encodePlan(label, plan, cfg, W, H, FPS, srcLuma) {
+  const chunks = [];
+  const results = [];
+  let error = null;
+
+  const decCanvas = new OffscreenCanvas(W, H);
+  const decCtx = decCanvas.getContext('2d', { willReadFrequently: true });
+  let decIdx = 0;
+  const decoder = new VideoDecoder({
+    output: (frame) => {
+      try {
+        decCtx.drawImage(frame, 0, 0);
+        const img = decCtx.getImageData(0, 0, W, H);
+        if (srcLuma[decIdx]) {
+          const luma = lumaHalf(img.data, W, H);
+          results.push({
+            i: decIdx,
+            own: psnrLuma(luma, srcLuma[decIdx]),
+            prev: srcLuma[decIdx - 1] ? psnrLuma(luma, srcLuma[decIdx - 1]) : null,
+          });
+        }
+        decIdx++;
+      } catch (e) {
+        log(`${label} decode error: ${e?.message || e}`);
+      } finally {
+        frame.close();
+      }
+    },
+    error: (e) => log(`${label} decoder error: ${e?.message || e}`),
+  });
+  try { decoder.configure({ codec: cfg.codec }); } catch {}
+
+  const encoder = new VideoEncoder({
+    output: (chunk) => {
+      const bytes = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(bytes);
+      chunks.push(bytes);
+      if (decoder.state === 'configured') decoder.decode(chunk);
+    },
+    error: (e) => {
+      error = e;
+      log(`${label} encoder error: ${e?.message || e}`);
+    },
+  });
+  encoder.configure(cfg);
+
+  const buffers = await settleBuffers(encoder);
+  if (!buffers || buffers.length === 0) {
+    return { chunks, results, error: new Error('getAllFrameBuffers() returned nothing — missing --enable-experimental-web-platform-features ?'), bufferCount: 0 };
+  }
+  log(`${label}: buffer handles: ${buffers.length} (plan needs ${plan.slots})`);
+  if (buffers.length < plan.slots) {
+    return { chunks, results, error: new Error(`encoder advertises ${buffers.length} handles; the preset needs ${plan.slots}`), bufferCount: buffers.length };
+  }
+
+  const frameCanvas = new OffscreenCanvas(W, H);
+  const frameCtx = frameCanvas.getContext('2d');
+  for (let i = 0; i < plan.frames.length && !error; i++) {
+    const f = plan.frames[i];
+    drawPattern(frameCtx, W, H, i);
+    const frame = new VideoFrame(frameCanvas, {
+      timestamp: i * 1e6 / FPS,
+      duration: 1e6 / FPS,
+    });
+    try {
+      encoder.encode(frame, {
+        keyFrame: f.key,
+        referenceBuffers: f.refs.map((r) => buffers[r]),
+        updateBuffer: buffers[f.update],
+      });
+    } catch (e) {
+      if (!error) { error = e; log(`${label} encode() threw: ${e?.message || e}`); }
+    } finally {
+      frame.close();
+    }
+    log(`${label}: submitted frame ${i}: ${f.key ? 'K' : 'P'} refs{${f.refs.join(',')}} -> ${f.update}`);
+  }
+  if (!error) {
+    try {
+      await Promise.race([
+        encoder.flush(),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('flush timed out after 10 s')), 10000)),
+      ]);
+    } catch (e) {
+      if (!error) { error = e; log(`${label} flush error: ${e?.message || e}`); }
+    }
+  }
+  if (decoder.state === 'configured') {
+    try { await Promise.race([decoder.flush(), new Promise((r) => setTimeout(r, 3000))]); } catch {}
+  }
+  return { chunks, results, error, bufferCount: buffers.length };
+}
+
+// --- run -------------------------------------------------------------------
+
+let runMeta = {};
+
 async function run() {
-  chunks.length = 0; srcLuma.length = 0; decResults.length = 0; encoderError = null;
+  runMeta = {};
   const res = document.getElementById('res').value;
   const preset = PRESETS[document.getElementById('preset').value];
+  const withControl = preset.frames.length === 2;
   const W = res === '1080p' ? 1920 : 1280;
   const H = res === '1080p' ? 1080 : 720;
   const BITRATE = res === '1080p' ? 8000000 : 4000000;
   const FPS = 30;
-  log(`preset: ${document.getElementById('preset').value} (${preset.frames.length} frames, ${preset.slots}-slot plan)`);
+  log(`preset: ${document.getElementById('preset').value} (${preset.frames.length} frames, ${preset.slots}-slot plan${withControl ? ', with A/B control' : ''})`);
 
-  // AV1 main 4:2:0 config.
-  config = null;
+  let config = null;
   for (const codec of ['av01.0.04M.08', 'av01.0.08M.08']) {
     const c = {
       codec, width: W, height: H, bitrate: BITRATE, framerate: FPS,
@@ -223,172 +329,104 @@ async function run() {
   }
   log(`encoder: ${config.codec} manual ${W}x${H} @ ${BITRATE} bps`);
 
-  // Source pattern capture (for the PSNR table).
+  // Source pattern capture for all frame indices used by any plan.
   const srcCanvas = new OffscreenCanvas(W, H);
   const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
-
-  const decCanvas = new OffscreenCanvas(W, H);
-  const decCtx = decCanvas.getContext('2d', { willReadFrequently: true });
-  let decIdx = 0;
-  const decoder = new VideoDecoder({
-    output: (frame) => {
-      try {
-        decCtx.drawImage(frame, 0, 0);
-        const img = decCtx.getImageData(0, 0, W, H);
-        if (srcLuma[decIdx]) {
-          const luma = lumaHalf(img.data, W, H);
-          decResults.push({
-            i: decIdx,
-            own: psnrLuma(luma, srcLuma[decIdx]),
-            prev: srcLuma[decIdx - 1] ? psnrLuma(luma, srcLuma[decIdx - 1]) : null,
-          });
-        }
-        decIdx++;
-      } catch (e) {
-        log('decode error: ' + (e?.message || e));
-      } finally {
-        frame.close();
-      }
-    },
-    error: (e) => log('decoder error: ' + (e?.message || e)),
-  });
-  try { decoder.configure({ codec: config.codec }); } catch {}
-
-  const encoder = new VideoEncoder({
-    output: (chunk) => {
-      const bytes = new Uint8Array(chunk.byteLength);
-      chunk.copyTo(bytes);
-      chunks.push(bytes);
-      if (decoder.state === 'configured') decoder.decode(chunk);
-    },
-    error: (e) => {
-      encoderError = e;
-      log('encoder error: ' + (e?.message || e));
-    },
-  });
-  encoder.configure(config);
-
-  const buffers = await settleBuffers(encoder);
-  if (!buffers || buffers.length === 0) {
-    log('ERROR: getAllFrameBuffers() returned nothing — the manual reference');
-    log('  buffer API is not enabled (missing --enable-experimental-web-platform-features ?)');
-    return;
-  }
-  log(`buffer handles: ${buffers.length} (plan needs ${preset.slots})`);
-  if (buffers.length < preset.slots) {
-    log(`ERROR: this encoder advertises ${buffers.length} handles; the preset`);
-    log(`  needs ${preset.slots}. Expected on Intel Arc AV1 (7 handles).`);
-    return;
-  }
-
-  const frameCanvas = new OffscreenCanvas(W, H);
-  const frameCtx = frameCanvas.getContext('2d');
-  for (let i = 0; i < preset.frames.length && !encoderError; i++) {
-    const f = preset.frames[i];
-    drawPattern(frameCtx, W, H, i);
+  const maxFrames = Math.max(preset.frames.length, CONTROL.frames.length);
+  const srcLuma = [];
+  for (let i = 0; i < maxFrames; i++) {
     drawPattern(srcCtx, W, H, i);
     srcLuma.push(lumaHalf(srcCtx.getImageData(0, 0, W, H).data, W, H));
-    const frame = new VideoFrame(frameCanvas, {
-      timestamp: i * 1e6 / FPS,
-      duration: 1e6 / FPS,
-    });
-    try {
-      encoder.encode(frame, {
-        keyFrame: f.key,
-        referenceBuffers: f.refs.map((r) => buffers[r]),
-        updateBuffer: buffers[f.update],
-      });
-    } catch (e) {
-      if (!encoderError) { encoderError = e; log('encode() threw: ' + (e?.message || e)); }
-    } finally {
-      frame.close();
-    }
-    log(`submitted frame ${i}: ${f.key ? 'K' : 'P'} refs{${f.refs.join(',')}} -> ${f.update}`);
-  }
-  // The affected driver may never fail the encoder: flush with a guard.
-  if (!encoderError) {
-    try {
-      await Promise.race([
-        encoder.flush(),
-        new Promise((_, rej) => setTimeout(() => rej(new Error('flush timed out after 10 s')), 10000)),
-      ]);
-    } catch (e) {
-      if (!encoderError) { encoderError = e; log('flush error: ' + (e?.message || e)); }
-    }
-  }
-  if (decoder.state === 'configured') {
-    try { await Promise.race([decoder.flush(), new Promise((r) => setTimeout(r, 3000))]); } catch {}
   }
 
-  showResults();
+  const repro = await encodePlan('repro', preset, config, W, H, FPS, srcLuma);
+  let control = null;
+  if (withControl && !repro.error) {
+    log('--- A/B control: identical frames, safe reference refs{0} -> 1 ---');
+    control = await encodePlan('control', CONTROL, config, W, H, FPS, srcLuma);
+  }
+  showResults(repro, control);
 }
 
-function showResults() {
-  log(`done: ${chunks.length} chunk(s), ${chunks.reduce((s, c) => s + c.length, 0)} bytes` +
-      (encoderError ? `, encoder error: ${encoderError.message || encoderError}` : ''));
-
-  if (decResults.length) {
-    let html = '<table><tr><th>frame</th><th>type</th><th>PSNR vs own source</th>' +
-               '<th>PSNR vs previous source</th></tr>';
-    for (const r of decResults) {
-      const type = r.i === 0 ? 'key' : 'inter (references keyframe slots)';
-      const prev = r.prev === null ? '-' : `${r.prev.toFixed(1)} dB`;
-      html += `<tr><td>${r.i}</td><td>${type}</td><td>${r.own.toFixed(1)} dB</td><td>${prev}</td></tr>`;
-    }
-    document.getElementById('qtable').innerHTML = html + '</table>';
-  } else {
-    document.getElementById('qtable').innerHTML = '';
+function showResults(repro, control) {
+  log(`repro done: ${repro.chunks.length} chunk(s), ${repro.chunks.reduce((s, c) => s + c.length, 0)} bytes` +
+      (repro.error ? `, encoder error: ${repro.error.message || repro.error}` : ''));
+  if (control) {
+    log(`control done: ${control.chunks.length} chunk(s), ${control.chunks.reduce((s, c) => s + c.length, 0)} bytes` +
+        (control.error ? `, encoder error: ${control.error.message || control.error}` : ''));
   }
 
+  const row = (label, r) => {
+    const type = r.i === 0 ? 'key' : 'inter';
+    const prev = r.prev === null ? '-' : `${r.prev.toFixed(1)} dB`;
+    return `<tr><td>${label}</td><td>${r.i}</td><td>${type}</td>` +
+           `<td>${r.own.toFixed(1)} dB</td><td>${prev}</td></tr>`;
+  };
+  let html = '<table><tr><th>stream</th><th>frame</th><th>type</th>' +
+             '<th>PSNR vs own source</th><th>PSNR vs previous source</th></tr>';
+  for (const r of repro.results) html += row('repro', r);
+  if (control) for (const r of control.results) html += row('control', r);
+  document.getElementById('qtable').innerHTML = html + '</table>';
+
   const v = document.getElementById('verdict');
-  const inter = decResults.filter((r) => r.i > 0);
-  const worstInter = inter.length ? Math.min(...inter.map((r) => r.own)) : null;
-  // Wrong reference signature: the decoded frame matches the PREVIOUS source
-  // better than its own source (it was predicted from the keyframe picture
-  // while its own content moved on).
-  const prevWins = inter.filter((r) => r.prev !== null && r.prev > r.own + 3).length;
-  if (encoderError && /Encoding|Flushing|initialization|creation/i.test(String(encoderError.message || encoderError))) {
+  const reproInter = repro.results.filter((r) => r.i > 0);
+  const reproKey = repro.results.find((r) => r.i === 0);
+  const worstInter = reproInter.length ? Math.min(...reproInter.map((r) => r.own)) : null;
+  const prevWins = reproInter.filter((r) => r.prev !== null && r.prev > r.own + 3).length;
+  const controlInter = control ? control.results.find((r) => r.i === 1) : null;
+  const abGap = controlInter ? controlInter.own - (worstInter ?? 0) : null;
+  const hard = repro.error && /Encoding|Flushing|initialization|creation/i.test(String(repro.error.message || repro.error));
+
+  if (hard) {
     v.textContent = `BUG REPRODUCED (hard failure): the encoder rejected the plan ` +
-      `("${encoderError.message || encoderError}"). Check chrome_debug.log for ` +
+      `("${repro.error.message || repro.error}"). Check chrome_debug.log for ` +
       `"D3D12VEA error 13: ... unexpected number of subregions: 0, expected 1."`;
     v.className = 'repro';
-  } else if (worstInter !== null && (worstInter < 20 || prevWins > 0)) {
-    v.textContent = `BUG REPRODUCED (silent wrong prediction): ` +
-      (worstInter < 20
-        ? `the inter frame decodes at ${worstInter.toFixed(1)} dB against its source`
-        : `${prevWins} inter frame(s) decode closer to the previous frame than their own source`) +
-      ` — the encoder predicted from the wrong reference picture (a reference to the ` +
-      `keyframe must reproduce the source exactly). Check chrome_debug.log for ` +
+  } else if (abGap !== null && abGap > 8) {
+    v.textContent = `BUG REPRODUCED (wrong prediction, A/B-proven): the same two frames ` +
+      `score ${controlInter.own.toFixed(1)} dB with the safe reference but only ` +
+      `${worstInter.toFixed(1)} dB with the affected reference (${abGap.toFixed(1)} dB collapse) — ` +
+      `the encoder predicted from the wrong picture. Check chrome_debug.log for ` +
       `"unexpected number of subregions: 0, expected 1."`;
+    v.className = 'repro';
+  } else if (worstInter !== null && (worstInter < 20 || prevWins > 0 ||
+      (reproKey && worstInter < reproKey.own - 5))) {
+    v.textContent = `BUG REPRODUCED (wrong prediction): ` +
+      (worstInter < 20 || (reproKey && worstInter < reproKey.own - 5)
+        ? `the inter frame decodes at ${worstInter.toFixed(1)} dB — below its own keyframe reference ` +
+          `(${reproKey ? reproKey.own.toFixed(1) : '?'} dB), which a correct prediction cannot do`
+        : `${prevWins} inter frame(s) decode closer to the previous frame than their own source`) +
+      `. Check chrome_debug.log for "unexpected number of subregions: 0, expected 1."`;
     v.className = 'repro';
   } else {
     v.textContent = `Not reproduced on this configuration` +
       (worstInter !== null ? ` (worst inter frame ${worstInter.toFixed(1)} dB vs own source)` : ' (no decoded inter frames)') +
+      (abGap !== null ? `, A/B gap ${abGap.toFixed(1)} dB` : '') +
       `. Also check chrome_debug.log for the "unexpected number of subregions" line — ` +
       `it is the ground-truth signature even when quality looks acceptable.`;
     v.className = 'clean';
   }
 
-  const bytes = new Uint8Array(chunks.reduce((s, c) => s + c.length, 0));
+  const bytes = new Uint8Array(repro.chunks.reduce((s, c) => s + c.length, 0));
   let o = 0;
-  for (const c of chunks) { bytes.set(c, o); o += c.length; }
-  const meta = JSON.stringify({
+  for (const c of repro.chunks) { bytes.set(c, o); o += c.length; }
+  runMeta = {
     chrome: navigator.userAgent,
     config,
     preset: document.getElementById('preset').value,
-    bufferCount: preset.slots,
     requestPlan: PRESETS[document.getElementById('preset').value].frames,
-    frames: decResults,
-    encoderError: encoderError ? String(encoderError.message || encoderError) : null,
+    controlPlan: control ? CONTROL.frames : null,
+    repro: { frames: repro.results, error: repro.error ? String(repro.error.message || repro.error) : null },
+    control: control ? { frames: control.results, error: control.error ? String(control.error.message || control.error) : null } : null,
     streamBytes: bytes.length,
-  }, null, 2);
+  };
   const blob = new Blob([bytes]);
   const dl = document.getElementById('dl');
   dl.href = URL.createObjectURL(blob);
   dl.download = 'intel_av1_manual_keyframe_repro.av1';
   dl.style.display = 'inline-block';
-  dl.textContent = `Download stream (${(bytes.length / 1024).toFixed(1)} KB) + copy this JSON:`;
-  console.log(meta);
+  dl.textContent = `Download repro stream (${(bytes.length / 1024).toFixed(1)} KB) + copy this JSON:`;
+  console.log(JSON.stringify(runMeta, null, 2));
 }
 
 document.getElementById('start').addEventListener('click', () =>
