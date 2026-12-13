@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>D3D12 AV1 manual reference &mdash; post-keyframe wrong-prediction repro (Intel)</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; max-width: 960px; margin: 24px auto; padding: 0 16px; }
+  h1 { font-size: 18px; }
+  .flags { background: #f4f4f4; border: 1px solid #ddd; padding: 8px 12px;
+           font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  table { border-collapse: collapse; margin: 10px 0; }
+  td, th { border: 1px solid #ccc; padding: 4px 12px; text-align: right; }
+  th { background: #f0f0f0; }
+  #log { white-space: pre-wrap; font-family: ui-monospace, Consolas, monospace; font-size: 12px;
+         background: #f8f8f8; border: 1px solid #ddd; padding: 8px; max-height: 260px; overflow: auto; }
+  #verdict { font-weight: bold; font-size: 15px; margin: 12px 0; }
+  .repro { color: #b00; }
+  .clean { color: #070; }
+  button, select { font-size: 15px; padding: 6px 12px; }
+  #dl { display: none; margin: 10px 0; }
+</style>
+</head>
+<body>
+<h1>D3D12 AV1 manual reference &mdash; post-keyframe wrong-prediction reproduction</h1>
+<p>Launch Chrome with:</p>
+<div class="flags">--enable-experimental-web-platform-features</div>
+<p>The manual reference buffer API (scalabilityMode 'manual') is gated behind that
+flag. Optional: add <span class="flags">--enable-logging --v=1</span> and check
+<code>chrome_debug.log</code> for the signature line:</p>
+<div class="flags">D3D12VEA error 13: D3D12VideoEncodeAV1Delegate: unexpected number of
+subregions: 0, expected 1.</div>
+<p>Affected Intel drivers mis-handle a manual inter frame that references a slot
+which was refreshed by the previous keyframe's all-slot refresh but was not the
+keyframe's own update slot: the encode completes, but the frame is predicted from
+the wrong picture (garbage quality), and the driver writes broken output metadata
+(subregions = 0) that Chromium reports as error 13. Longer random patterns
+escalate to hard encode failures. Healthy encoders reproduce the source frame
+exactly (a reference to the keyframe is a perfect reference).</p>
+
+<p>
+  Resolution: <select id="res"><option value="720p">1280x720</option><option value="1080p">1920x1080</option></select>
+  Preset:
+  <select id="preset">
+    <option value="intel-2f-4slot">minimal: keyframe + 1 frame (4-slot plan)</option>
+    <option value="intel-2f-7slot">keyframe + 1 frame (7-slot plan)</option>
+    <option value="intel-8f-4slot">8-frame random plan (hard-failure repro)</option>
+  </select>
+  <button id="start">Start</button>
+</p>
+<p>Expected platforms: Intel Arc / Core Ultra (the defect was seen on Arc 140V).
+On other vendors this page reports "not reproduced".</p>
+
+<div id="verdict"></div>
+<div id="qtable"></div>
+<div id="log"></div>
+<a id="dl" download>Download stream (for the bug report)</a>
+
+<script>
+'use strict';
+
+// ---------------------------------------------------------------------------
+// Drives the manual reference buffer API with a seeded request plan:
+//   frame 0: keyframe, no references, update slot 0
+//   frame 1: inter frame referencing slots OTHER than 0 (all of which hold the
+//            keyframe picture after its 0xFF refresh), update a third slot
+// The 8-frame preset extends the plan with the random-phase requests that
+// escalate the defect into a hard encode failure.
+// Each encoded frame is decoded in-page and scored (luma PSNR) against its own
+// source pattern; the inter frame must reproduce the source exactly.
+// ---------------------------------------------------------------------------
+
+const PRESETS = {
+  // From the CI-suite trace: av1-manual-stress, random phase, 4-slot plan.
+  'intel-2f-4slot': { slots: 4, frames: [
+    { key: true,  refs: [],     update: 0 },
+    { key: false, refs: [2, 1], update: 3 },
+  ] },
+  // 7-slot plan.
+  'intel-2f-7slot': { slots: 7, frames: [
+    { key: true,  refs: [],        update: 0 },
+    { key: false, refs: [4, 5, 1], update: 6 },
+  ] },
+  // 8-frame random plan (4 slots) — hard failure on the affected driver.
+  'intel-8f-4slot': { slots: 4, frames: [
+    { key: true,  refs: [],        update: 0 },
+    { key: false, refs: [2, 1],    update: 3 },
+    { key: false, refs: [1, 3, 0], update: 2 },
+    { key: false, refs: [2, 0, 3], update: 1 },
+    { key: false, refs: [0],       update: 2 },
+    { key: false, refs: [2],       update: 3 },
+    { key: false, refs: [1, 2],    update: 3 },
+    { key: false, refs: [2, 3],    update: 1 },
+  ] },
+};
+
+const logEl = document.getElementById('log');
+const logLines = [];
+function log(s) {
+  logLines.push(s);
+  logEl.textContent = logLines.join('\n');
+  console.log(s);
+}
+
+// --- luma PSNR helpers -----------------------------------------------------
+
+function lumaHalf(data, w, h) {
+  const out = new Float32Array(Math.ceil(w / 2) * Math.ceil(h / 2));
+  let o = 0;
+  for (let y = 0; y + 1 < h; y += 2) {
+    for (let x = 0; x + 1 < w; x += 2) {
+      let s = 0;
+      for (let dy = 0; dy < 2; dy++) {
+        const row = (y + dy) * w * 4;
+        for (let dx = 0; dx < 2; dx++) {
+          const p = row + (x + dx) * 4;
+          s += 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+        }
+      }
+      out[o++] = s / 4;
+    }
+  }
+  return out;
+}
+function psnrLuma(a, b) {
+  let se = 0;
+  for (let i = 0; i < a.length; i++) {
+    const d = a[i] - b[i];
+    se += d * d;
+  }
+  const mse = se / a.length;
+  return mse > 0 ? 10 * Math.log10(255 * 255 / mse) : 99;
+}
+
+// --- deterministic moving pattern (frame i differs from frame i-1) ---------
+
+function drawPattern(ctx, w, h, i) {
+  const g = ctx.createLinearGradient(0, 0, w, h);
+  g.addColorStop(0, '#103060');
+  g.addColorStop(1, '#c06010');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, w, h);
+  const barW = Math.max(16, Math.floor(w / 16));
+  const barH = Math.max(16, Math.floor(h / 8));
+  const x = ((i * 23) % (w - barW)) | 0;
+  const y = (((i * 37) >> 1) % (h - barH)) | 0;
+  ctx.fillStyle = '#f0f0f0';
+  ctx.fillRect(x, y, barW, barH);
+  ctx.fillStyle = '#000';
+  ctx.font = `${Math.max(24, h / 12)}px monospace`;
+  ctx.fillText(`frame ${i}`, 24, Math.max(40, h / 8));
+}
+
+// --- run -------------------------------------------------------------------
+
+const chunks = [];        // encoded chunks in order
+const srcLuma = [];       // frame idx -> half-res luma
+const decResults = [];    // {i, psnr}
+let encoderError = null;
+let config = null;        // chosen VideoEncoderConfig (set by run())
+
+async function settleBuffers(encoder) {
+  // The real buffer count arrives asynchronously (encoder-info callback,
+  // ~100-500 ms after configure) and replaces the 3 hardcoded handles Blink
+  // pre-creates. Poll the full window and take the trailing value.
+  let buffers = encoder.getAllFrameBuffers();
+  let lastLen = buffers ? buffers.length : 0;
+  let lastChange = performance.now();
+  const deadline = performance.now() + 3000;
+  while (performance.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 15));
+    const next = encoder.getAllFrameBuffers();
+    const len = next ? next.length : 0;
+    if (len !== lastLen) {
+      buffers = next;
+      lastLen = len;
+      lastChange = performance.now();
+    }
+  }
+  if (performance.now() - lastChange < 250) return null;
+  return buffers;
+}
+
+async function run() {
+  chunks.length = 0; srcLuma.length = 0; decResults.length = 0; encoderError = null;
+  const res = document.getElementById('res').value;
+  const preset = PRESETS[document.getElementById('preset').value];
+  const W = res === '1080p' ? 1920 : 1280;
+  const H = res === '1080p' ? 1080 : 720;
+  const BITRATE = res === '1080p' ? 8000000 : 4000000;
+  const FPS = 30;
+  log(`preset: ${document.getElementById('preset').value} (${preset.frames.length} frames, ${preset.slots}-slot plan)`);
+
+  // AV1 main 4:2:0 config.
+  config = null;
+  for (const codec of ['av01.0.04M.08', 'av01.0.08M.08']) {
+    const c = {
+      codec, width: W, height: H, bitrate: BITRATE, framerate: FPS,
+      latencyMode: 'quality', hardwareAcceleration: 'prefer-hardware',
+      scalabilityMode: 'manual',
+    };
+    try {
+      if ((await VideoEncoder.isConfigSupported(c)).supported) { config = c; break; }
+    } catch {}
+  }
+  if (!config) {
+    log('ERROR: no supported manual AV1 config. Was the page launched with');
+    log('  --enable-experimental-web-platform-features ?');
+    const v = document.getElementById('verdict');
+    v.textContent = 'No manual AV1 encoder available on this machine (not the Intel configuration).';
+    v.className = 'clean';
+    return;
+  }
+  log(`encoder: ${config.codec} manual ${W}x${H} @ ${BITRATE} bps`);
+
+  // Source pattern capture (for the PSNR table).
+  const srcCanvas = new OffscreenCanvas(W, H);
+  const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
+
+  const decCanvas = new OffscreenCanvas(W, H);
+  const decCtx = decCanvas.getContext('2d', { willReadFrequently: true });
+  let decIdx = 0;
+  const decoder = new VideoDecoder({
+    output: (frame) => {
+      try {
+        decCtx.drawImage(frame, 0, 0);
+        const img = decCtx.getImageData(0, 0, W, H);
+        if (srcLuma[decIdx]) {
+          decResults.push({ i: decIdx, psnr: psnrLuma(lumaHalf(img.data, W, H), srcLuma[decIdx]) });
+        }
+        decIdx++;
+      } catch (e) {
+        log('decode error: ' + (e?.message || e));
+      } finally {
+        frame.close();
+      }
+    },
+    error: (e) => log('decoder error: ' + (e?.message || e)),
+  });
+  try { decoder.configure({ codec: config.codec }); } catch {}
+
+  const encoder = new VideoEncoder({
+    output: (chunk) => {
+      const bytes = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(bytes);
+      chunks.push(bytes);
+      if (decoder.state === 'configured') decoder.decode(chunk);
+    },
+    error: (e) => {
+      encoderError = e;
+      log('encoder error: ' + (e?.message || e));
+    },
+  });
+  encoder.configure(config);
+
+  const buffers = await settleBuffers(encoder);
+  if (!buffers || buffers.length === 0) {
+    log('ERROR: getAllFrameBuffers() returned nothing — the manual reference');
+    log('  buffer API is not enabled (missing --enable-experimental-web-platform-features ?)');
+    return;
+  }
+  log(`buffer handles: ${buffers.length} (plan needs ${preset.slots})`);
+  if (buffers.length < preset.slots) {
+    log(`ERROR: this encoder advertises ${buffers.length} handles; the preset`);
+    log(`  needs ${preset.slots}. Expected on Intel Arc AV1 (7 handles).`);
+    return;
+  }
+
+  const frameCanvas = new OffscreenCanvas(W, H);
+  const frameCtx = frameCanvas.getContext('2d');
+  for (let i = 0; i < preset.frames.length && !encoderError; i++) {
+    const f = preset.frames[i];
+    drawPattern(frameCtx, W, H, i);
+    drawPattern(srcCtx, W, H, i);
+    srcLuma.push(lumaHalf(srcCtx.getImageData(0, 0, W, H).data, W, H));
+    const frame = new VideoFrame(frameCanvas, {
+      timestamp: i * 1e6 / FPS,
+      duration: 1e6 / FPS,
+    });
+    try {
+      encoder.encode(frame, {
+        keyFrame: f.key,
+        referenceBuffers: f.refs.map((r) => buffers[r]),
+        updateBuffer: buffers[f.update],
+      });
+    } catch (e) {
+      if (!encoderError) { encoderError = e; log('encode() threw: ' + (e?.message || e)); }
+    } finally {
+      frame.close();
+    }
+    log(`submitted frame ${i}: ${f.key ? 'K' : 'P'} refs{${f.refs.join(',')}} -> ${f.update}`);
+  }
+  // The affected driver may never fail the encoder: flush with a guard.
+  if (!encoderError) {
+    try {
+      await Promise.race([
+        encoder.flush(),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('flush timed out after 10 s')), 10000)),
+      ]);
+    } catch (e) {
+      if (!encoderError) { encoderError = e; log('flush error: ' + (e?.message || e)); }
+    }
+  }
+  if (decoder.state === 'configured') {
+    try { await Promise.race([decoder.flush(), new Promise((r) => setTimeout(r, 3000))]); } catch {}
+  }
+
+  showResults();
+}
+
+function showResults() {
+  log(`done: ${chunks.length} chunk(s), ${chunks.reduce((s, c) => s + c.length, 0)} bytes` +
+      (encoderError ? `, encoder error: ${encoderError.message || encoderError}` : ''));
+
+  if (decResults.length) {
+    let html = '<table><tr><th>frame</th><th>type</th><th>PSNR vs source</th></tr>';
+    for (const r of decResults) {
+      const type = r.i === 0 ? 'key' : 'inter (references keyframe slots)';
+      html += `<tr><td>${r.i}</td><td>${type}</td><td>${r.psnr.toFixed(1)} dB</td></tr>`;
+    }
+    document.getElementById('qtable').innerHTML = html + '</table>';
+  } else {
+    document.getElementById('qtable').innerHTML = '';
+  }
+
+  const v = document.getElementById('verdict');
+  const inter = decResults.filter((r) => r.i > 0);
+  const worstInter = inter.length ? Math.min(...inter.map((r) => r.psnr)) : null;
+  if (encoderError && /Encoding|Flushing|initialization|creation/i.test(String(encoderError.message || encoderError))) {
+    v.textContent = `BUG REPRODUCED (hard failure): the encoder rejected the plan ` +
+      `("${encoderError.message || encoderError}"). Check chrome_debug.log for ` +
+      `"D3D12VEA error 13: ... unexpected number of subregions: 0, expected 1."`;
+    v.className = 'repro';
+  } else if (worstInter !== null && worstInter < 20) {
+    v.textContent = `BUG REPRODUCED (silent wrong prediction): the inter frame decodes ` +
+      `at ${worstInter.toFixed(1)} dB against its source — the encoder predicted from the ` +
+      `wrong reference picture (a reference to the keyframe must reproduce the source exactly). ` +
+      `Check chrome_debug.log for "unexpected number of subregions: 0, expected 1."`;
+    v.className = 'repro';
+  } else {
+    v.textContent = `Not reproduced on this configuration` +
+      (worstInter !== null ? ` (worst inter frame ${worstInter.toFixed(1)} dB)` : ' (no decoded inter frames)') +
+      `.`;
+    v.className = 'clean';
+  }
+
+  const bytes = new Uint8Array(chunks.reduce((s, c) => s + c.length, 0));
+  let o = 0;
+  for (const c of chunks) { bytes.set(c, o); o += c.length; }
+  const meta = JSON.stringify({
+    chrome: navigator.userAgent,
+    config,
+    preset: document.getElementById('preset').value,
+    bufferCount: preset.slots,
+    requestPlan: PRESETS[document.getElementById('preset').value].frames,
+    frames: decResults,
+    encoderError: encoderError ? String(encoderError.message || encoderError) : null,
+    streamBytes: bytes.length,
+  }, null, 2);
+  const blob = new Blob([bytes]);
+  const dl = document.getElementById('dl');
+  dl.href = URL.createObjectURL(blob);
+  dl.download = 'intel_av1_manual_keyframe_repro.av1';
+  dl.style.display = 'inline-block';
+  dl.textContent = `Download stream (${(bytes.length / 1024).toFixed(1)} KB) + copy this JSON:`;
+  console.log(meta);
+}
+
+document.getElementById('start').addEventListener('click', () =>
+  run().catch((e) => log('fatal: ' + (e?.message || e))));
+</script>
+</body>
+</html>
