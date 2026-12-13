@@ -130,6 +130,9 @@ function psnrLuma(a, b) {
 }
 
 // --- deterministic moving pattern (frame i differs from frame i-1) ---------
+// Three vertical bar bands with hard edges move 5 px per frame, plus a
+// static checkerboard strip — sharp edges make a wrong-prediction frame
+// collapse in PSNR instead of blending into smooth content.
 
 function drawPattern(ctx, w, h, i) {
   const g = ctx.createLinearGradient(0, 0, w, h);
@@ -137,12 +140,20 @@ function drawPattern(ctx, w, h, i) {
   g.addColorStop(1, '#c06010');
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, w, h);
-  const barW = Math.max(16, Math.floor(w / 16));
-  const barH = Math.max(16, Math.floor(h / 8));
-  const x = ((i * 23) % (w - barW)) | 0;
-  const y = (((i * 37) >> 1) % (h - barH)) | 0;
-  ctx.fillStyle = '#f0f0f0';
-  ctx.fillRect(x, y, barW, barH);
+  const shift = (i * 5) % 64;
+  const barColors = ['rgb(180,90,90)', 'rgb(90,170,90)', 'rgb(90,90,180)'];
+  for (let band = 0; band < 3; band++) {
+    ctx.fillStyle = barColors[band];
+    for (let x = band * 16 + shift; x < w; x += 64) {
+      ctx.fillRect(x, 0, 16, h);
+    }
+  }
+  ctx.fillStyle = 'rgb(90,180,190)';
+  for (let y = h - 96; y < h; y += 32) {
+    for (let x = ((y / 32) % 2) * 32; x < w; x += 64) {
+      ctx.fillRect(x, y, 32, 32);
+    }
+  }
   ctx.fillStyle = '#000';
   ctx.font = `${Math.max(24, h / 12)}px monospace`;
   ctx.fillText(`frame ${i}`, 24, Math.max(40, h / 8));
@@ -152,7 +163,7 @@ function drawPattern(ctx, w, h, i) {
 
 const chunks = [];        // encoded chunks in order
 const srcLuma = [];       // frame idx -> half-res luma
-const decResults = [];    // {i, psnr}
+const decResults = [];    // {i, own, prev}
 let encoderError = null;
 let config = null;        // chosen VideoEncoderConfig (set by run())
 
@@ -222,7 +233,12 @@ async function run() {
         decCtx.drawImage(frame, 0, 0);
         const img = decCtx.getImageData(0, 0, W, H);
         if (srcLuma[decIdx]) {
-          decResults.push({ i: decIdx, psnr: psnrLuma(lumaHalf(img.data, W, H), srcLuma[decIdx]) });
+          const luma = lumaHalf(img.data, W, H);
+          decResults.push({
+            i: decIdx,
+            own: psnrLuma(luma, srcLuma[decIdx]),
+            prev: srcLuma[decIdx - 1] ? psnrLuma(luma, srcLuma[decIdx - 1]) : null,
+          });
         }
         decIdx++;
       } catch (e) {
@@ -310,10 +326,12 @@ function showResults() {
       (encoderError ? `, encoder error: ${encoderError.message || encoderError}` : ''));
 
   if (decResults.length) {
-    let html = '<table><tr><th>frame</th><th>type</th><th>PSNR vs source</th></tr>';
+    let html = '<table><tr><th>frame</th><th>type</th><th>PSNR vs own source</th>' +
+               '<th>PSNR vs previous source</th></tr>';
     for (const r of decResults) {
       const type = r.i === 0 ? 'key' : 'inter (references keyframe slots)';
-      html += `<tr><td>${r.i}</td><td>${type}</td><td>${r.psnr.toFixed(1)} dB</td></tr>`;
+      const prev = r.prev === null ? '-' : `${r.prev.toFixed(1)} dB`;
+      html += `<tr><td>${r.i}</td><td>${type}</td><td>${r.own.toFixed(1)} dB</td><td>${prev}</td></tr>`;
     }
     document.getElementById('qtable').innerHTML = html + '</table>';
   } else {
@@ -329,9 +347,9 @@ function showResults() {
     v.className = 'repro';
   } else {
     const inter = decResults.filter((r) => r.i > 0);
-    const worstInter = inter.length ? Math.min(...inter.map((r) => r.psnr)) : null;
+    const worstInter = inter.length ? Math.min(...inter.map((r) => r.own)) : null;
     v.textContent = `Not reproduced on this configuration` +
-      (worstInter !== null ? ` (worst inter frame ${worstInter.toFixed(1)} dB)` : '') +
+      (worstInter !== null ? ` (worst inter frame ${worstInter.toFixed(1)} dB vs own source)` : '') +
       `.`;
     v.className = 'clean';
   }
