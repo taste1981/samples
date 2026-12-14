@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NV AV1 manual-ref crash &mdash; RTX 5090</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; max-width: 900px; margin: 24px auto; padding: 0 16px; }
+  h1 { font-size: 18px; }
+  .run { background: #f4f4f4; border: 1px solid #ddd; padding: 8px 12px; white-space: pre-wrap;
+         font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+  #log { white-space: pre-wrap; font-family: ui-monospace, Consolas, monospace; font-size: 12px;
+         background: #f8f8f8; border: 1px solid #ddd; padding: 8px; max-height: 300px; overflow: auto; }
+  #verdict { font-weight: bold; font-size: 15px; margin: 12px 0; }
+  .repro { color: #b00; }
+  .clean { color: #070; }
+  button, select { font-size: 15px; padding: 6px 12px; }
+</style>
+</head>
+<body>
+<h1>NV AV1 manual-ref crash &mdash; RTX 5090</h1>
+<p>How to run &mdash; open this URL with:</p>
+<div class="run">chrome.exe --enable-experimental-web-platform-features https://taste1981.github.io/samples/nv-av1-manual-updated-slot-repro/</div>
+<p>Encodes <code>K &rarr; 0 &middot; refs{0} &rarr; 6 &middot; refs{6} &rarr; 0</code> with
+the manual reference buffer API. On an RTX 5090 the third frame &mdash; a reference to
+the slot the previous frame just updated &mdash; fails the encode. Expect "REPRODUCED"
+on the 5090, "NOT reproduced" elsewhere. Add <code>--enable-logging --v=1</code> for
+the driver error line in <code>chrome_debug.log</code>; D3D12 debug layer: see README.
+A failed run wedges the GPU encoder process &mdash; restart Chrome between attempts.</p>
+
+<p>
+  Preset:
+  <select id="preset">
+    <option value="minimal" selected>minimal: K · {0}→6 · {6}→0 (3 frames)</option>
+    <option value="minimal-upd1">variant: K · {0}→6 · {6}→1</option>
+    <option value="minimal-ref5">variant: K · {0}→5 · {5}→0</option>
+    <option value="repeat-5x">repeat: K · {0}→6 x5 · {6}→0 (7 frames)</option>
+    <option value="random-22f">random-22f: suite frames 55..76</option>
+    <option value="full-random">full-random: 240 frames (suite generator)</option>
+    <option value="single-ref-control">control: K · {0}→1 · {1}→0</option>
+  </select>
+  <button id="start">Run</button>
+</p>
+
+<div id="verdict"></div>
+<div id="log"></div>
+
+<script>
+'use strict';
+const logEl = document.getElementById('log');
+const lines = [];
+function log(s) { lines.push(s); logEl.textContent = lines.join('\n'); console.log(s); }
+
+function mulberry32(a) {
+  let t = a >>> 0;
+  return function () {
+    t += 0x6d2b79f5;
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function randomPhase(n, total) {
+  const frames = [];
+  const rng = mulberry32(0x59526060);
+  const keyEvery = n * 4;
+  const lastUpdate = Array(n).fill(-keyEvery);
+  let lastKeyframe = -keyEvery;
+  for (let i = 0; frames.length < total; i++) {
+    if (i % keyEvery === 0) {
+      frames.push({ key: true, refs: [], update: i % n });
+      lastUpdate.fill(i - keyEvery);
+      lastUpdate[i % n] = i;
+      lastKeyframe = i;
+      continue;
+    }
+    let update;
+    let refs;
+    if (i % keyEvery === 1) {
+      update = 1 + Math.floor(rng() * (n - 1));
+      refs = [0];
+      lastUpdate[update] = i;
+    } else {
+      update = Math.floor(rng() * n);
+      lastUpdate[update] = i;
+      const candidates = [];
+      for (let s = 0; s < n; s++) {
+        if (s !== update && i - lastUpdate[s] <= 4) candidates.push(s);
+      }
+      if (candidates.length === 0) {
+        let best = -1;
+        let bestAge = Infinity;
+        for (let s = 0; s < n; s++) {
+          const age = i - lastUpdate[s];
+          if (s !== update && lastUpdate[s] >= lastKeyframe && age < bestAge) {
+            best = s;
+            bestAge = age;
+          }
+        }
+        if (best === -1) {
+          if (update === 0) {
+            update = 1 + (i % (n - 1));
+            lastUpdate[update] = i;
+          }
+          best = 0;
+        }
+        candidates.push(best);
+      }
+      const refCount = 1 + Math.floor(rng() * candidates.length);
+      const pool = candidates.slice();
+      const chosen = [];
+      while (chosen.length < refCount && pool.length) {
+        const j = Math.floor(rng() * pool.length);
+        chosen.push(pool[j]);
+        pool.splice(j, 1);
+      }
+      chosen.sort((a, b) => a - b);
+      refs = chosen;
+    }
+    frames.push({ key: false, refs, update });
+  }
+  return frames;
+}
+
+const RANDOM_22F = [
+  { key: true,  refs: [],        update: 0 },
+  { key: false, refs: [0],       update: 6 },
+  { key: false, refs: [6],       update: 0 },
+  { key: false, refs: [0],       update: 3 },
+  { key: false, refs: [3],       update: 6 },
+  { key: false, refs: [3, 6],    update: 0 },
+  { key: false, refs: [6],       update: 4 },
+  { key: false, refs: [6],       update: 0 },
+  { key: false, refs: [0, 4],    update: 6 },
+  { key: false, refs: [0, 6],    update: 4 },
+  { key: false, refs: [0, 4, 6], update: 1 },
+  { key: false, refs: [1, 6],    update: 0 },
+  { key: false, refs: [0, 6],    update: 3 },
+  { key: false, refs: [4],       update: 3 },
+  { key: false, refs: [1, 3],    update: 0 },
+  { key: false, refs: [0, 3],    update: 4 },
+  { key: false, refs: [0],       update: 6 },
+  { key: false, refs: [3],       update: 6 },
+  { key: false, refs: [4],       update: 6 },
+  { key: false, refs: [4],       update: 6 },
+  { key: false, refs: [4],       update: 6 },
+  { key: false, refs: [6],       update: 0 },
+];
+
+function presetPlan(name, n) {
+  const P = (refs, update) => ({ key: false, refs, update });
+  switch (name) {
+    case 'minimal':
+      return { label: (i) => `step${i}`, frames: [
+        { key: true, refs: [], update: 0 }, P([0], 6), P([6], 0) ] };
+    case 'minimal-upd1':
+      return { label: (i) => `step${i}`, frames: [
+        { key: true, refs: [], update: 0 }, P([0], 6), P([6], 1) ] };
+    case 'minimal-ref5':
+      return { label: (i) => `step${i}`, frames: [
+        { key: true, refs: [], update: 0 }, P([0], 5), P([5], 0) ] };
+    case 'repeat-5x':
+      return { label: (i) => `step${i}`, frames: [
+        { key: true, refs: [], update: 0 },
+        P([0], 6), P([0], 6), P([0], 6), P([0], 6), P([0], 6), P([6], 0) ] };
+    case 'single-ref-control':
+      return { label: (i) => `step${i}`, frames: [
+        { key: true, refs: [], update: 0 }, P([0], 1), P([1], 0) ] };
+    case 'random-22f':
+      return { label: (i) => `random#${i}`, frames: RANDOM_22F.slice() };
+    case 'full-random':
+      return { label: (i) => `random#${i}`, frames: randomPhase(n, 240) };
+    default:
+      throw new Error('unknown preset ' + name);
+  }
+}
+
+async function settleBufferCount(encoder) {
+  let buffers = encoder.getAllFrameBuffers();
+  let lastLen = buffers ? buffers.length : 0;
+  let lastChange = performance.now();
+  const deadline = performance.now() + 3000;
+  while (performance.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 15));
+    const next = encoder.getAllFrameBuffers();
+    const len = next ? next.length : 0;
+    if (len !== lastLen) {
+      buffers = next;
+      lastLen = len;
+      lastChange = performance.now();
+    }
+  }
+  if (performance.now() - lastChange < 250) return null;
+  return buffers;
+}
+
+function draw(ctx, w, h, i) {
+  ctx.fillStyle = i % 2 ? '#204060' : '#602040';
+  ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = '#fff';
+  ctx.fillRect((i * 5) % w, h / 2, 64, 64);
+}
+
+const params = new URLSearchParams(location.search);
+if (params.get('preset')) document.getElementById('preset').value = params.get('preset');
+
+let encoder = null;
+
+async function run() {
+  const verdictEl = document.getElementById('verdict');
+  verdictEl.textContent = '';
+  lines.length = 0;
+  logEl.textContent = '';
+  if (encoder && encoder.state !== 'closed') { try { encoder.close(); } catch (e) {} }
+
+  const w = 1280;
+  const h = 720;
+  const presetName = document.getElementById('preset').value;
+
+  let attemptError = null;
+  let outstanding = 0;
+  let succeededCount = 0;
+  const failedFrames = [];
+  const pendingTrace = new Map();
+  const frameDurUs = 33333;
+
+  encoder = new VideoEncoder({
+    output: (chunk) => {
+      outstanding--;
+      const d = pendingTrace.get(chunk.timestamp);
+      if (d) {
+        pendingTrace.delete(chunk.timestamp);
+        succeededCount++;
+        log(`${d.frame}/${d.total} ${d.label} ${d.key ? 'K' : 'P'} ` +
+            `refs{${d.refs.join(',')}} -> ${d.update} succeed`);
+      }
+    },
+    error: (e) => {
+      attemptError = e;
+      for (const [ts, d] of [...pendingTrace.entries()].sort((a, b) => a[1].frame - b[1].frame)) {
+        pendingTrace.delete(ts);
+        failedFrames.push(d.frame);
+        log(`${d.frame}/${d.total} ${d.label} ${d.key ? 'K' : 'P'} ` +
+            `refs{${d.refs.join(',')}} -> ${d.update} fail`);
+      }
+    },
+  });
+
+  encoder.configure({
+    codec: 'av01.0.04M.08',
+    width: w, height: h,
+    bitrate: 4_000_000, framerate: 30,
+    latencyMode: 'quality',
+    hardwareAcceleration: 'prefer-hardware',
+    scalabilityMode: 'manual',
+  });
+
+  const settled = await settleBufferCount(encoder);
+  if (!settled) {
+    log('buffer count did not settle after 3 s — restart Chrome and retry');
+    return;
+  }
+  const n = settled.length;
+  log(`settled buffer count: ${n}`);
+
+  const plan = presetPlan(presetName, n);
+  const maxSlot = Math.max(0, ...plan.frames.flatMap((f) => [f.update, ...f.refs]));
+  if (maxSlot >= n) {
+    log(`preset needs slot ${maxSlot} but only ${n} buffer handles are available`);
+    return;
+  }
+  const buffers = encoder.getAllFrameBuffers();
+  log(`attempt@${n} slots: ${plan.frames.length}-frame plan  [${n} slots]`);
+
+  const cvs = new OffscreenCanvas(w, h);
+  const ctx = cvs.getContext('2d');
+  let idx = 0;
+  try {
+    for (const f of plan.frames) {
+      if (attemptError) break;
+      // Serial submission: wait for the previous frame's output first.
+      await new Promise((resolve) => {
+        const t0 = performance.now();
+        const tick = () => {
+          if (outstanding <= 0 || attemptError) return resolve();
+          if (performance.now() - t0 > 30_000) {
+            log('serial wait timed out after 30 s');
+            return resolve();
+          }
+          setTimeout(tick, 0);
+        };
+        tick();
+      });
+      draw(ctx, w, h, idx);
+      const frame = new VideoFrame(cvs, { timestamp: idx * frameDurUs, duration: frameDurUs });
+      try {
+        outstanding++;
+        encoder.encode(frame, {
+          keyFrame: f.key,
+          referenceBuffers: f.refs.map((r) => buffers[r]),
+          updateBuffer: buffers[f.update],
+        });
+      } finally {
+        frame.close();
+      }
+      pendingTrace.set(idx * frameDurUs, {
+        frame: idx, total: plan.frames.length, label: plan.label(idx),
+        key: f.key, refs: f.refs, update: f.update,
+      });
+      idx++;
+    }
+    await encoder.flush();
+  } catch (e) {
+    if (!attemptError) attemptError = e;
+  }
+
+  if (!attemptError && failedFrames.length === 0) {
+    verdictEl.className = 'clean';
+    verdictEl.textContent = `NOT reproduced: ${succeededCount}/${plan.frames.length} frames produced output.`;
+  } else {
+    verdictEl.className = 'repro';
+    verdictEl.textContent =
+      `REPRODUCED: ${succeededCount}/${plan.frames.length} frames produced output; ` +
+      `failed frame(s): ${failedFrames.length ? failedFrames.join(', ') : 'at flush'}; ` +
+      `error: ${attemptError ? (attemptError.message || attemptError) : 'none reported'}`;
+    log('— the GPU encoder process may be wedged for this Chrome launch: ' +
+        'restart Chrome before running again.');
+  }
+}
+
+document.getElementById('start').addEventListener('click', run);
+run(); // auto-run the minimal preset on page load
+</script>
+</body>
+</html>
