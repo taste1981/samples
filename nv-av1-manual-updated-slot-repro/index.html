@@ -178,19 +178,22 @@ async function settleBufferCount(encoder) {
   let buffers = encoder.getAllFrameBuffers();
   let lastLen = buffers ? buffers.length : 0;
   let lastChange = performance.now();
-  const deadline = performance.now() + 3000;
+  let firstChangeAt = null;
+  const t0 = performance.now();
+  const deadline = t0 + 3000;
   while (performance.now() < deadline) {
     await new Promise((r) => setTimeout(r, 15));
     const next = encoder.getAllFrameBuffers();
     const len = next ? next.length : 0;
     if (len !== lastLen) {
+      if (firstChangeAt === null) firstChangeAt = performance.now() - t0;
       buffers = next;
       lastLen = len;
       lastChange = performance.now();
     }
   }
-  if (performance.now() - lastChange < 250) return null;
-  return buffers;
+  if (performance.now() - lastChange < 250) return { buffers: null, firstChangeAt };
+  return { buffers, firstChangeAt };
 }
 
 function draw(ctx, w, h, i) {
@@ -212,9 +215,31 @@ async function run() {
   logEl.textContent = '';
   if (encoder && encoder.state !== 'closed') { try { encoder.close(); } catch (e) {} }
 
+  const presetName = document.getElementById('preset').value;
   const w = 1280;
   const h = 720;
-  const presetName = document.getElementById('preset').value;
+  const baseConfig = {
+    codec: 'av01.0.04M.08',
+    width: 1280, height: 720,
+    bitrate: 4_000_000, framerate: 30,
+    latencyMode: 'quality',
+    hardwareAcceleration: 'prefer-hardware',
+    scalabilityMode: 'manual',
+  };
+  try {
+    const support = await VideoEncoder.isConfigSupported(baseConfig);
+    log(`AV1 hardware encode (isConfigSupported): ` +
+        `${support.supported ? 'supported' : 'NOT supported'}`);
+    if (!support.supported) {
+      verdictEl.className = 'repro';
+      verdictEl.textContent =
+        'AV1 hardware encoding is not supported on this platform — ' +
+        'this page targets the NVIDIA RTX 5090.';
+      return;
+    }
+  } catch (e) {
+    log('isConfigSupported threw: ' + e);
+  }
 
   let attemptError = null;
   let outstanding = 0;
@@ -245,22 +270,25 @@ async function run() {
     },
   });
 
-  encoder.configure({
-    codec: 'av01.0.04M.08',
-    width: w, height: h,
-    bitrate: 4_000_000, framerate: 30,
-    latencyMode: 'quality',
-    hardwareAcceleration: 'prefer-hardware',
-    scalabilityMode: 'manual',
-  });
+  encoder.configure(baseConfig);
 
-  const settled = await settleBufferCount(encoder);
+  try {
+    log('getAllFrameBuffers() right after configure: ' +
+        encoder.getAllFrameBuffers().length +
+        ' (blink placeholder until the encoder info arrives)');
+  } catch (e) {
+    log('getAllFrameBuffers() threw: ' + e);
+  }
+
+  const { buffers: settled, firstChangeAt } = await settleBufferCount(encoder);
   if (!settled) {
     log('buffer count did not settle after 3 s — restart Chrome and retry');
     return;
   }
   const n = settled.length;
-  log(`settled buffer count: ${n}`);
+  log(`getAllFrameBuffers() probe: first change at ` +
+      `${firstChangeAt === null ? 'none' : Math.round(firstChangeAt) + ' ms'} ` +
+      `-> ${n} (settled)`);
 
   const plan = presetPlan(presetName, n);
   const maxSlot = Math.max(0, ...plan.frames.flatMap((f) => [f.update, ...f.refs]));

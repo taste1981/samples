@@ -15,6 +15,9 @@ chrome.exe --enable-experimental-web-platform-features https://taste1981.github.
 The page auto-runs the 3-frame trigger; other presets cover the update-slot /
 reference-slot variants, the 5-consecutive-updates shape, the exact 22 suite
 frames, the full 240-frame seeded random phase, and a single-ref control.
+On load it first verifies AV1 hardware encode support (`isConfigSupported`)
+and probes `getAllFrameBuffers()` until the real slot count settles, then
+runs the trigger.
 
 **Capturing the D3D12 debug layer:**
 
