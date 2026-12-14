@@ -24,7 +24,7 @@ ref with POC" / "reference count overflow").
 **Run:**
 
 ```
-chrome --enable-experimental-web-platform-features \
+chrome.exe --enable-experimental-web-platform-features \
   https://taste1981.github.io/samples/nv-manual-ltr-repro/nv_manual_ltr_repro.html
 ```
 

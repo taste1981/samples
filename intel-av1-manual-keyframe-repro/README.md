@@ -23,7 +23,7 @@ wedged GPU encoder process.
 **Run:**
 
 ```
-chrome --enable-experimental-web-platform-features \
+chrome.exe --enable-experimental-web-platform-features \
   https://taste1981.github.io/samples/intel-av1-manual-keyframe-repro/intel_av1_manual_keyframe_repro.html
 ```
 

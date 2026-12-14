@@ -14,7 +14,7 @@ HEVC L1T2 and H.264 L1T3 are unaffected; Intel Arc 140V is correct.
 **Run (both flags required on NVIDIA):**
 
 ```
-chrome --enable-features=D3D12VideoEncodeAcceleratorL1T3 \
+chrome.exe --enable-features=D3D12VideoEncodeAcceleratorL1T3 \
   --disable-gpu-driver-bug-workarounds \
   https://taste1981.github.io/samples/hevc-l1t3-nv-rps-repro/hevc_l1t3_nv_rps_repro.html
 ```
