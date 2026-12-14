@@ -25,7 +25,7 @@ ref with POC" / "reference count overflow").
 
 ```
 chrome --enable-experimental-web-platform-features \
-  nv-manual-ltr-repro/nv_manual_ltr_repro.html
+  https://taste1981.github.io/samples/nv-manual-ltr-repro/nv_manual_ltr_repro.html
 ```
 
 Add `--enable-logging --v=1` and grep `chrome_debug.log` for the

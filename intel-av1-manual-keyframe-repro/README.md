@@ -24,7 +24,7 @@ wedged GPU encoder process.
 
 ```
 chrome --enable-experimental-web-platform-features \
-  intel-av1-manual-keyframe-repro/intel_av1_manual_keyframe_repro.html
+  https://taste1981.github.io/samples/intel-av1-manual-keyframe-repro/intel_av1_manual_keyframe_repro.html
 ```
 
 Add `--enable-logging --v=1` and grep `chrome_debug.log` for the

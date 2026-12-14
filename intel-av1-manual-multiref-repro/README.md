@@ -23,7 +23,7 @@ report.
 
 ```
 chrome --enable-experimental-web-platform-features \
-  intel-av1-manual-multiref-repro/intel_av1_manual_multiref_repro.html
+  https://taste1981.github.io/samples/intel-av1-manual-multiref-repro/intel_av1_manual_multiref_repro.html
 ```
 
 Add `--enable-logging --v=1` to capture the driver error line.
