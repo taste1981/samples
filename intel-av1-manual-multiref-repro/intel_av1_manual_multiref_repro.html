@@ -1,0 +1,551 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>D3D12 AV1 manual reference &mdash; in-stream multi-reference failure (Intel Luna Lake)</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; max-width: 960px; margin: 24px auto; padding: 0 16px; }
+  h1 { font-size: 18px; }
+  .flags { background: #f4f4f4; border: 1px solid #ddd; padding: 8px 12px;
+           font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  table { border-collapse: collapse; margin: 10px 0; }
+  td, th { border: 1px solid #ccc; padding: 4px 12px; text-align: right; }
+  th { background: #f0f0f0; }
+  #log { white-space: pre-wrap; font-family: ui-monospace, Consolas, monospace; font-size: 12px;
+         background: #f8f8f8; border: 1px solid #ddd; padding: 8px; max-height: 260px; overflow: auto; }
+  #verdict { font-weight: bold; font-size: 15px; margin: 12px 0; }
+  .repro { color: #b00; }
+  .clean { color: #070; }
+  button, select { font-size: 15px; padding: 6px 12px; }
+  #dl { display: none; margin: 10px 0; }
+</style>
+</head>
+<body>
+<h1>D3D12 AV1 manual reference &mdash; in-stream multi-reference failure reproduction</h1>
+<p>Launch Chrome with:</p>
+<div class="flags">--enable-experimental-web-platform-features</div>
+<p>The manual reference buffer API (scalabilityMode 'manual') is gated behind that
+flag. Optional: add <span class="flags">--enable-logging --v=1</span> and check
+<code>chrome_debug.log</code> for the D3D12VEA error line — include it in the
+bug report (the exact driver error code for this failure is not yet
+characterized).</p>
+<p>Affected Intel (Luna Lake / Arc 140V) drivers fail AV1 manual-reference
+encodes that contain <b>two-reference frames inside a stream</b> — mundane
+shapes: every reference targets a slot the app explicitly updated, listed in
+ascending slot order (the SVC-path convention), e.g.
+<code>K -> 0 · refs{0} -> 1 · refs{0,1} -> 2</code>. The same stream with
+single-reference frames only encodes cleanly. The failure escalates: longer
+plans die with an encode error, and the failed session can wedge the GPU
+encoder process for the rest of the Chrome launch. This page generates the
+exact request plans the encode-CI suite uses (same seeded generator), decodes
+back in-page, and runs a single-reference A/B control over the same updates.</p>
+
+<p>
+  Resolution: <select id="res"><option value="720p">1280x720</option><option value="1080p">1920x1080</option></select>
+  Preset:
+  <select id="preset">
+    <option value="minimal-3f">minimal: K · refs{0}→1 · refs{0,1}→2 (3 slots, 3 frames)</option>
+    <option value="l1t3-12f">l1t3-emu phase (3 slots, 12 frames)</option>
+    <option value="l1t1t2t3-26f">l1t1+l1t2+l1t3 phases (3 slots, 23 frames)</option>
+    <option value="full-3slot">full 240-frame plan (3 slots — known failing)</option>
+    <option value="full-7slot">full 240-frame plan (7 slots — known failing)</option>
+  </select>
+  <button id="start">Start</button>
+</p>
+<p>Expected platforms: Intel Luna Lake (Arc 140V). On other vendors this page
+reports "not reproduced".</p>
+
+<div id="verdict"></div>
+<div id="qtable"></div>
+<div id="log"></div>
+<a id="dl" download>Download stream (for the bug report)</a>
+
+<script>
+'use strict';
+
+// ---------------------------------------------------------------------------
+// Generates the encode-CI suite's disciplined manual-reference plans (same
+// seed and rules as d3d12-encode-ci's buildStressPhases) and drives them
+// through the manual reference buffer API. Discipline: every reference
+// targets a slot the app explicitly updated, listed in ascending slot order.
+// The A/B control re-encodes the same frames with single references only
+// (same updates) — the exact isolation between "single-ref stream passes"
+// and "multi-ref stream fails".
+// ---------------------------------------------------------------------------
+
+const PHASE_NAMES = ['l1t1-emu', 'l1t2-emu', 'l1t3-emu', 'maxrefs', 'deeprobin', 'random'];
+
+function mulberry32(a) {
+  let t = a >>> 0;
+  return function () {
+    t += 0x6d2b79f5;
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function buildStressPhases(n, total, filter = null) {
+  const wanted = (name) => !filter || filter.includes(name);
+  const l1t1 = [];
+  for (let i = 0; i < n; i++) {
+    l1t1.push(i === 0 ? { key: true, refs: [], update: 0 }
+                      : { key: false, refs: [(i - 1) % n], update: i });
+  }
+  const l1t2 = [];
+  for (let p = 0; p < 4; p++) {
+    l1t2.push(p === 0 ? { key: true, refs: [], update: 0 }
+                      : { key: false, refs: [0], update: 0 });
+    l1t2.push({ key: false, refs: [0], update: 1 });
+  }
+  const l1t3 = [];
+  if (n >= 3) {
+    for (let p = 0; p < 3; p++) {
+      l1t3.push(p === 0 ? { key: true, refs: [], update: 0 }
+                        : { key: false, refs: [0], update: 0 });
+      if (p === 0) {
+        l1t3.push({ key: false, refs: [0], update: 1 });
+        l1t3.push({ key: false, refs: [0, 1], update: 2 });
+        l1t3.push({ key: false, refs: [0, 1], update: 2 });
+      } else {
+        l1t3.push({ key: false, refs: [0, 1], update: 2 });
+        l1t3.push({ key: false, refs: [0], update: 1 });
+        l1t3.push({ key: false, refs: [0, 1], update: 2 });
+      }
+    }
+  }
+  const maxrefs = [];
+  for (let i = 0; i < n; i++) {
+    maxrefs.push(i === 0 ? { key: true, refs: [], update: 0 }
+                         : { key: false, refs: Array.from({ length: i }, (_, r) => r), update: i });
+  }
+  const deeprobin = [];
+  for (let c = 0; c < 3; c++) {
+    for (let i = 0; i < n; i++) {
+      if (c === 0 && i === 0) {
+        deeprobin.push({ key: true, refs: [], update: 0 });
+        continue;
+      }
+      if (c === 0) {
+        deeprobin.push({ key: false, refs: Array.from({ length: i }, (_, r) => r), update: i });
+        continue;
+      }
+      const refs = Array.from({ length: n - 1 }, (_, r) => (r < i ? r : r + 1));
+      deeprobin.push({ key: false, refs, update: i });
+    }
+  }
+  const random = [];
+  const rng = mulberry32(0x59526060);
+  const keyEvery = n * 4;
+  const lastUpdate = Array(n).fill(-keyEvery);
+  const usedByKeptPhases = [
+    { name: 'l1t1-emu', frames: l1t1 },
+    { name: 'l1t2-emu', frames: l1t2 },
+    { name: 'l1t3-emu', frames: l1t3 },
+    { name: 'maxrefs', frames: maxrefs },
+    { name: 'deeprobin', frames: deeprobin },
+  ].filter((p) => wanted(p.name)).reduce((s, p) => s + p.frames.length, 0);
+  let lastKeyframe = -keyEvery;
+  for (let i = 0; usedByKeptPhases + random.length < total; i++) {
+    if (i % keyEvery === 0) {
+      random.push({ key: true, refs: [], update: i % n });
+      lastUpdate.fill(i - keyEvery);
+      lastUpdate[i % n] = i;
+      lastKeyframe = i;
+      continue;
+    }
+    let update;
+    let refs;
+    if (i % keyEvery === 1) {
+      update = 1 + Math.floor(rng() * (n - 1));
+      refs = [0];
+      lastUpdate[update] = i;
+    } else {
+      update = Math.floor(rng() * n);
+      lastUpdate[update] = i;
+      const candidates = [];
+      for (let s = 0; s < n; s++) {
+        if (s !== update && i - lastUpdate[s] <= 4) candidates.push(s);
+      }
+      if (candidates.length === 0) {
+        let best = -1;
+        let bestAge = Infinity;
+        for (let s = 0; s < n; s++) {
+          const age = i - lastUpdate[s];
+          if (s !== update && lastUpdate[s] >= lastKeyframe && age < bestAge) {
+            best = s;
+            bestAge = age;
+          }
+        }
+        if (best === -1) {
+          if (update === 0) {
+            update = 1 + (i % (n - 1));
+            lastUpdate[update] = i;
+          }
+          best = 0;
+        }
+        candidates.push(best);
+      }
+      const refCount = 1 + Math.floor(rng() * candidates.length);
+      const pool = candidates.slice();
+      const chosen = [];
+      while (chosen.length < refCount && pool.length) {
+        const j = Math.floor(rng() * pool.length);
+        chosen.push(pool[j]);
+        pool.splice(j, 1);
+      }
+      chosen.sort((a, b) => a - b);
+      refs = chosen;
+    }
+    random.push({ key: false, refs, update });
+  }
+  const phases = [
+    { name: 'l1t1-emu', frames: l1t1 },
+    { name: 'l1t2-emu', frames: l1t2 },
+    { name: 'l1t3-emu', frames: l1t3 },
+    { name: 'maxrefs', frames: maxrefs },
+    { name: 'deeprobin', frames: deeprobin },
+    { name: 'random', frames: random },
+  ];
+  return phases.filter((p) => wanted(p.name));
+}
+
+const PRESETS = {
+  'minimal-3f':    { slots: 3, total: 3,  phases: ['l1t3-emu'] },
+  'l1t3-12f':      { slots: 3, total: 12, phases: ['l1t3-emu'] },
+  'l1t1t2t3-26f':  { slots: 3, total: 23, phases: ['l1t1-emu', 'l1t2-emu', 'l1t3-emu'] },
+  'full-3slot':    { slots: 3, total: 240, phases: PHASE_NAMES },
+  'full-7slot':    { slots: 7, total: 240, phases: PHASE_NAMES },
+};
+
+const logEl = document.getElementById('log');
+const logLines = [];
+function log(s) {
+  logLines.push(s);
+  logEl.textContent = logLines.join('\n');
+  console.log(s);
+}
+
+// --- luma PSNR helpers -----------------------------------------------------
+
+function lumaHalf(data, w, h) {
+  const out = new Float32Array(Math.ceil(w / 2) * Math.ceil(h / 2));
+  let o = 0;
+  for (let y = 0; y + 1 < h; y += 2) {
+    for (let x = 0; x + 1 < w; x += 2) {
+      let s = 0;
+      for (let dy = 0; dy < 2; dy++) {
+        const row = (y + dy) * w * 4;
+        for (let dx = 0; dx < 2; dx++) {
+          const p = row + (x + dx) * 4;
+          s += 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+        }
+      }
+      out[o++] = s / 4;
+    }
+  }
+  return out;
+}
+function psnrLuma(a, b) {
+  let se = 0;
+  for (let i = 0; i < a.length; i++) {
+    const d = a[i] - b[i];
+    se += d * d;
+  }
+  const mse = se / a.length;
+  return mse > 0 ? 10 * Math.log10(255 * 255 / mse) : 99;
+}
+
+// --- deterministic moving pattern ------------------------------------------
+
+function drawPattern(ctx, w, h, i) {
+  const g = ctx.createLinearGradient(0, 0, w, h);
+  g.addColorStop(0, '#103060');
+  g.addColorStop(1, '#c06010');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, w, h);
+  const shift = (i * 5) % 64;
+  const barColors = ['rgb(180,90,90)', 'rgb(90,170,90)', 'rgb(90,90,180)'];
+  for (let band = 0; band < 3; band++) {
+    ctx.fillStyle = barColors[band];
+    for (let x = band * 16 + shift; x < w; x += 64) {
+      ctx.fillRect(x, 0, 16, h);
+    }
+  }
+  ctx.fillStyle = 'rgb(90,180,190)';
+  for (let y = h - 96; y < h; y += 32) {
+    for (let x = ((y / 32) % 2) * 32; x < w; x += 64) {
+      ctx.fillRect(x, y, 32, 32);
+    }
+  }
+  ctx.fillStyle = '#000';
+  ctx.font = `${Math.max(24, h / 12)}px monospace`;
+  ctx.fillText(`frame ${i}`, 24, Math.max(40, h / 8));
+}
+
+// --- one encode+decode pass over a plan ------------------------------------
+
+async function settleBuffers(encoder) {
+  let buffers = encoder.getAllFrameBuffers();
+  let lastLen = buffers ? buffers.length : 0;
+  let lastChange = performance.now();
+  const deadline = performance.now() + 3000;
+  while (performance.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 15));
+    const next = encoder.getAllFrameBuffers();
+    const len = next ? next.length : 0;
+    if (len !== lastLen) {
+      buffers = next;
+      lastLen = len;
+      lastChange = performance.now();
+    }
+  }
+  if (performance.now() - lastChange < 250) return null;
+  return buffers;
+}
+
+async function encodePlan(label, frames, cfg, W, H, FPS, srcLuma) {
+  const chunks = [];
+  const results = [];
+  let error = null;
+
+  const decCanvas = new OffscreenCanvas(W, H);
+  const decCtx = decCanvas.getContext('2d', { willReadFrequently: true });
+  let decIdx = 0;
+  const decoder = new VideoDecoder({
+    output: (frame) => {
+      try {
+        decCtx.drawImage(frame, 0, 0);
+        const img = decCtx.getImageData(0, 0, W, H);
+        if (srcLuma[decIdx]) {
+          const luma = lumaHalf(img.data, W, H);
+          results.push({
+            i: decIdx,
+            own: psnrLuma(luma, srcLuma[decIdx]),
+            prev: srcLuma[decIdx - 1] ? psnrLuma(luma, srcLuma[decIdx - 1]) : null,
+          });
+        }
+        decIdx++;
+      } catch (e) {
+        log(`${label} decode error: ${e?.message || e}`);
+      } finally {
+        frame.close();
+      }
+    },
+    error: (e) => log(`${label} decoder error: ${e?.message || e}`),
+  });
+  let decoderConfigured = false;
+
+  const encoder = new VideoEncoder({
+    output: (chunk, metadata) => {
+      const bytes = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(bytes);
+      chunks.push(bytes);
+      if (!decoderConfigured && metadata?.decoderConfig) {
+        try {
+          decoder.configure(metadata.decoderConfig);
+          decoderConfigured = true;
+        } catch (e) {
+          log(`${label} decoder configure failed: ${e?.message || e}`);
+        }
+      }
+      if (decoderConfigured) decoder.decode(chunk);
+    },
+    error: (e) => {
+      error = e;
+      log(`${label} encoder error: ${e?.message || e}`);
+    },
+  });
+  encoder.configure(cfg);
+
+  const buffers = await settleBuffers(encoder);
+  if (!buffers || buffers.length === 0) {
+    return { chunks, results, error: new Error('getAllFrameBuffers() returned nothing — missing --enable-experimental-web-platform-features ?'), bufferCount: 0 };
+  }
+  log(`${label}: buffer handles: ${buffers.length} (plan needs ${Math.max(...frames.map((f) => Math.max(f.update, ...f.refs))) + 1})`);
+  const needSlots = Math.max(...frames.map((f) => Math.max(f.update, ...f.refs))) + 1;
+  if (buffers.length < needSlots) {
+    return { chunks, results, error: new Error(`encoder advertises ${buffers.length} handles; the preset needs ${needSlots}`), bufferCount: buffers.length };
+  }
+
+  const frameCanvas = new OffscreenCanvas(W, H);
+  const frameCtx = frameCanvas.getContext('2d');
+  for (let i = 0; i < frames.length && !error; i++) {
+    const f = frames[i];
+    drawPattern(frameCtx, W, H, i);
+    const frame = new VideoFrame(frameCanvas, {
+      timestamp: i * 1e6 / FPS,
+      duration: 1e6 / FPS,
+    });
+    try {
+      encoder.encode(frame, {
+        keyFrame: f.key,
+        referenceBuffers: f.refs.map((r) => buffers[r]),
+        updateBuffer: buffers[f.update],
+      });
+    } catch (e) {
+      if (!error) { error = e; log(`${label} encode() threw: ${e?.message || e}`); }
+    } finally {
+      frame.close();
+    }
+    log(`${label}: submitted frame ${i}: ${f.key ? 'K' : 'P'} refs{${f.refs.join(',')}} -> ${f.update}`);
+  }
+  if (!error) {
+    try {
+      await Promise.race([
+        encoder.flush(),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('flush timed out after 10 s')), 10000)),
+      ]);
+    } catch (e) {
+      if (!error) { error = e; log(`${label} flush error: ${e?.message || e}`); }
+    }
+  }
+  if (decoderConfigured) {
+    try { await Promise.race([decoder.flush(), new Promise((r) => setTimeout(r, 3000))]); } catch {}
+  }
+  return { chunks, results, error, bufferCount: buffers.length };
+}
+
+// --- run -------------------------------------------------------------------
+
+let runMeta = {};
+let config = null;
+let plan = [];           // the built request plan (set by run())
+
+async function run() {
+  runMeta = {};
+  const res = document.getElementById('res').value;
+  const preset = PRESETS[document.getElementById('preset').value];
+  const W = res === '1080p' ? 1920 : 1280;
+  const H = res === '1080p' ? 1080 : 720;
+  const BITRATE = res === '1080p' ? 8000000 : 4000000;
+  const FPS = 30;
+  log(`preset: ${document.getElementById('preset').value} (${preset.slots}-slot plan)`);
+
+  // The exact suite plan: build the requested phases, slice to the preset's
+  // frame budget.
+  plan = [];
+  for (const ph of buildStressPhases(preset.slots, Math.max(preset.total, preset.slots * 4), preset.phases)) {
+    for (const f of ph.frames) plan.push(f);
+  }
+  plan = plan.slice(0, preset.total);
+  log(`plan: ${plan.length} frames`);
+
+  config = null;
+  for (const codec of ['av01.0.04M.08', 'av01.0.08M.08']) {
+    const c = {
+      codec, width: W, height: H, bitrate: BITRATE, framerate: FPS,
+      latencyMode: 'quality', hardwareAcceleration: 'prefer-hardware',
+      scalabilityMode: 'manual',
+    };
+    try {
+      if ((await VideoEncoder.isConfigSupported(c)).supported) { config = c; break; }
+    } catch {}
+  }
+  if (!config) {
+    log('ERROR: no supported manual AV1 config. Was the page launched with');
+    log('  --enable-experimental-web-platform-features ?');
+    const v = document.getElementById('verdict');
+    v.textContent = 'No manual AV1 encoder available on this machine (not the Intel configuration).';
+    v.className = 'clean';
+    return;
+  }
+  log(`encoder: ${config.codec} manual ${W}x${H} @ ${BITRATE} bps`);
+
+  const srcCanvas = new OffscreenCanvas(W, H);
+  const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
+  const srcLuma = [];
+  for (let i = 0; i < plan.length; i++) {
+    drawPattern(srcCtx, W, H, i);
+    srcLuma.push(lumaHalf(srcCtx.getImageData(0, 0, W, H).data, W, H));
+  }
+
+  const repro = await encodePlan('repro', plan, config, W, H, FPS, srcLuma);
+  // A/B control: the same frames with single references only (same updates).
+  let control = null;
+  const withControl = plan.length <= 26 && !repro.error;
+  if (withControl) {
+    log('--- A/B control: identical frames, single references only ---');
+    const controlPlan = plan.map((f) => ({ ...f, refs: f.refs.slice(0, 1) }));
+    control = await encodePlan('control', controlPlan, config, W, H, FPS, srcLuma);
+  }
+  showResults(repro, control);
+}
+
+function showResults(repro, control) {
+  log(`repro done: ${repro.chunks.length} chunk(s), ${repro.chunks.reduce((s, c) => s + c.length, 0)} bytes` +
+      (repro.error ? `, encoder error: ${repro.error.message || repro.error}` : ''));
+  if (control) {
+    log(`control done: ${control.chunks.length} chunk(s), ${control.chunks.reduce((s, c) => s + c.length, 0)} bytes` +
+        (control.error ? `, encoder error: ${control.error.message || control.error}` : ''));
+  }
+
+  const row = (label, r) => {
+    const type = r.i === 0 ? 'key' : 'inter';
+    const prev = r.prev === null ? '-' : `${r.prev.toFixed(1)} dB`;
+    return `<tr><td>${label}</td><td>${r.i}</td><td>${type}</td>` +
+           `<td>${r.own.toFixed(1)} dB</td><td>${prev}</td></tr>`;
+  };
+  let html = '<table><tr><th>stream</th><th>frame</th><th>type</th>' +
+             '<th>PSNR vs own source</th><th>PSNR vs previous source</th></tr>';
+  for (const r of repro.results) html += row('repro', r);
+  if (control) for (const r of control.results) html += row('control', r);
+  document.getElementById('qtable').innerHTML = html + '</table>';
+
+  const v = document.getElementById('verdict');
+  const reproInter = repro.results.filter((r) => r.i > 0);
+  const reproKey = repro.results.find((r) => r.i === 0);
+  const worstInter = reproInter.length ? Math.min(...reproInter.map((r) => r.own)) : null;
+  const prevWins = reproInter.filter((r) => r.prev !== null && r.prev > r.own + 3).length;
+  const controlInter = control ? control.results.find((r) => r.i === 1) : null;
+  const abGap = controlInter ? controlInter.own - (worstInter ?? 0) : null;
+  const hard = repro.error && /Encoding|Flushing|initialization|creation/i.test(String(repro.error.message || repro.error));
+
+  if (hard) {
+    v.textContent = `BUG REPRODUCED (hard failure): the encoder rejected the plan ` +
+      `("${repro.error.message || repro.error}"). Check chrome_debug.log for the ` +
+      `D3D12VEA error line and include it in the bug report.`;
+    v.className = 'repro';
+  } else if (abGap !== null && abGap > 8) {
+    v.textContent = `BUG REPRODUCED (wrong prediction, A/B-proven): the same frames score ` +
+      `${controlInter.own.toFixed(1)} dB with single references but only ` +
+      `${worstInter.toFixed(1)} dB with the multi-reference plan (${abGap.toFixed(1)} dB collapse).`;
+    v.className = 'repro';
+  } else if (worstInter !== null && (worstInter < 20 || prevWins > 0 ||
+      (reproKey && worstInter < reproKey.own - 5))) {
+    v.textContent = `BUG REPRODUCED (wrong prediction): an inter frame decodes below its own ` +
+      `keyframe reference or closer to the previous frame than its own source.`;
+    v.className = 'repro';
+  } else {
+    v.textContent = `Not reproduced on this configuration` +
+      (worstInter !== null ? ` (worst inter frame ${worstInter.toFixed(1)} dB vs own source)` : ' (no decoded inter frames)') +
+      (abGap !== null ? `, A/B gap ${abGap.toFixed(1)} dB` : '') +
+      `.`;
+    v.className = 'clean';
+  }
+
+  const bytes = new Uint8Array(repro.chunks.reduce((s, c) => s + c.length, 0));
+  let o = 0;
+  for (const c of repro.chunks) { bytes.set(c, o); o += c.length; }
+  runMeta = {
+    chrome: navigator.userAgent,
+    config,
+    preset: document.getElementById('preset').value,
+    requestPlan: repro.error ? null : plan,
+    repro: { frames: repro.results, error: repro.error ? String(repro.error.message || repro.error) : null },
+    control: control ? { frames: control.results, error: control.error ? String(control.error.message || control.error) : null } : null,
+    streamBytes: bytes.length,
+  };
+  const blob = new Blob([bytes]);
+  const dl = document.getElementById('dl');
+  dl.href = URL.createObjectURL(blob);
+  dl.download = 'intel_av1_manual_multiref_repro.av1';
+  dl.style.display = 'inline-block';
+  dl.textContent = `Download repro stream (${(bytes.length / 1024).toFixed(1)} KB) + copy this JSON:`;
+  console.log(JSON.stringify(runMeta, null, 2));
+}
+
+document.getElementById('start').addEventListener('click', () =>
+  run().catch((e) => log('fatal: ' + (e?.message || e))));
+</script>
+</body>
+</html>
