@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<!--
+VBR vs CBR encode/decode comparison (200x200 four-color pattern).
+
+Mirrors the WebGPU pixel test's encoding configuration
+(content/test/data/gpu/webcodecs/webcodecs_common.js,
+prepareDecoderSource / ArrayBufferSource):
+  - encoder config: {codec, width, height, bitrate: 10000000, framerate: 24}
+    + annexb format, NO hardwareAcceleration / latencyMode / contentHint,
+    bitrateMode omitted = VBR (Blink peak = 10x target)
+  - every frame encoded with {keyFrame: false}
+  - pattern: fourColorsFrame + putBlackDots
+  - decoder configured from the encoder's decoderConfig metadata with
+    hardwareAcceleration 'prefer-hardware'
+
+?codec=h264 (default, avc1.42001E), ?codec=hevc (hvc1.1.6.L123.00) or
+?codec=av1 (av01.0.04M.08).
+?mode=variable|constant|both (default both; the CBR leg approximates the
+pre-CL path). ?bitrate=, ?fps=, ?size=WxH, ?codecstr= override the defaults.
+
+Run it in a Chrome build that contains the support_vbr CL, with
+--disable-features=MediaFoundationVideoEncodeAccelerator to exercise the
+D3D12 VEA path. The encoder requests hardwareAcceleration:
+'prefer-hardware', so a missing hardware VEA fails loudly (CONFIG NOT
+SUPPORTED) instead of falling back to a software encoder. Check the
+backend at chrome://media-internals.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>VBR vs CBR decode comparison</title>
+<style>
+  body { font-family: Consolas, monospace; margin: 16px; background: #111; color: #ddd; }
+  h3 { color: #7cf; }
+  .row { display: flex; gap: 24px; flex-wrap: wrap; }
+  .cell { background: #1c1c1c; padding: 10px; }
+  .cell h4 { margin: 2px 0 6px; color: #fd7; }
+  canvas { width: 400px; height: 400px; image-rendering: pixelated; background: #000; }
+  pre { margin: 6px 0 0; font-size: 12px; white-space: pre-wrap; }
+  #log { background: #1c1c1c; padding: 8px; font-size: 12px; }
+</style>
+</head>
+<body>
+<h3 id="title">200x200 four-color pattern — 10 Mbps encode/decode</h3>
+<div class="row">
+  <div class="cell">
+    <h4>Reference pattern</h4>
+    <canvas id="cv_ref" width="200" height="200"></canvas>
+    <pre id="st_ref">(waiting)</pre>
+  </div>
+  <div class="cell">
+    <h4>VBR — decoded (new driver-VBR path)</h4>
+    <canvas id="cv_vbr" width="200" height="200"></canvas>
+    <pre id="st_vbr">(waiting)</pre>
+  </div>
+  <div class="cell">
+    <h4>CBR — decoded (pre-CL path)</h4>
+    <canvas id="cv_cbr" width="200" height="200"></canvas>
+    <pre id="st_cbr">(waiting)</pre>
+  </div>
+</div>
+<pre id="log"></pre>
+<script>
+'use strict';
+const params = new URLSearchParams(window.location.search);
+const CODEC = params.get('codec') || 'h264';
+const MODE = params.get('mode') || 'both';   // variable | constant | both
+const BITRATE = parseInt(params.get('bitrate') || '10000000', 10);
+const FPS = parseInt(params.get('fps') || '24', 10);
+const SIZE = (params.get('size') || '200x200').split('x').map(Number);
+const W = SIZE[0], H = SIZE[1];
+// The WebGPU pixel test's codec strings (webcodecs_common.js).
+const CODEC_INFO_BASE = {
+  h264: {label: 'H.264', config: {codec: 'avc1.42001E', avc: {format: 'annexb'}}},
+  hevc: {label: 'HEVC', config: {codec: 'hvc1.1.6.L123.00', hevc: {format: 'annexb'}}},
+  av1: {label: 'AV1', config: {codec: 'av01.0.04M.08'}},
+}[CODEC] || {label: CODEC, config: {codec: CODEC}};
+let CODEC_INFO = CODEC_INFO_BASE;
+const codecStr = params.get('codecstr');
+if (codecStr) {
+  CODEC_INFO = {...CODEC_INFO_BASE,
+                config: {...CODEC_INFO_BASE.config, codec: codecStr}};
+}
+document.getElementById('title').textContent =
+    CODEC_INFO.label + ' 200x200 four-color pattern — 10 Mbps encode/decode';
+const $log = document.getElementById('log');
+
+function log(msg) {
+  $log.textContent += msg + '\n';
+  $log.scrollTop = $log.scrollHeight;
+  console.log(msg);
+}
+window.onerror = (m, s, l) => log('WINDOW ERROR: ' + m + ' @' + s + ':' + l);
+window.onunhandledrejection = (e) => log('UNHANDLED REJECTION: ' + e.reason);
+
+function withTimeout(promise, ms, label) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) =>
+        setTimeout(() => reject(new Error(label + ' timed out after ' + ms + 'ms')), ms)),
+  ]);
+}
+
+// The pixel test's pattern (webcodecs_common.js fourColorsFrame +
+// putBlackDots).
+function drawPattern(ctx, frameIdx) {
+  ctx.fillStyle = '#FFFF00'; ctx.fillRect(0, 0, W / 2, H / 2);
+  ctx.fillStyle = '#FF0000'; ctx.fillRect(W / 2, 0, W / 2, H / 2);
+  ctx.fillStyle = '#0000FF'; ctx.fillRect(0, H / 2, W / 2, H / 2);
+  ctx.fillStyle = '#00FF00'; ctx.fillRect(W / 2, H / 2, W / 2, H / 2);
+  ctx.fillStyle = 'white';
+  ctx.font = (H / 10) + 'px sans-serif';
+  ctx.fillText(frameIdx.toString(), W / 2, H / 2);
+  ctx.fillStyle = 'black';
+  const dot_size = 10, step = dot_size * 3;
+  for (let i = 1; i <= frameIdx; i++) {
+    let x = i * step;
+    let y = step * (x / W + 1);
+    x %= W;
+    ctx.fillRect(x, y, dot_size, dot_size);
+  }
+}
+
+function diffStats(decodedFrame, refCtx) {
+  const c = new OffscreenCanvas(W, H);
+  const cctx = c.getContext('2d');
+  cctx.drawImage(decodedFrame, 0, 0);
+  const a = refCtx.getImageData(0, 0, W, H).data;
+  const b = cctx.getImageData(0, 0, W, H).data;
+  let mae = 0, maxd = 0, worst = null;
+  for (let i = 0; i < a.length; i += 4) {
+    const d = Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) +
+              Math.abs(a[i + 2] - b[i + 2]);
+    mae += d;
+    if (d > maxd) {
+      maxd = d;
+      const px = (i / 4) % W, py = Math.floor(i / 4 / W);
+      worst = {x: px, y: py, src: [a[i], a[i + 1], a[i + 2]],
+               dec: [b[i], b[i + 1], b[i + 2]]};
+    }
+  }
+  mae /= (a.length / 4) * 3;
+  // The macroblock at the left edge that holds the yellow/blue boundary.
+  let edgeMae = 0, n = 0;
+  for (let y = 96; y < 112; y++) {
+    for (let x = 0; x < 16; x++) {
+      const i = (y * W + x) * 4;
+      edgeMae += Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) +
+                 Math.abs(a[i + 2] - b[i + 2]);
+      n++;
+    }
+  }
+  edgeMae /= n;
+  const i = (100 * W + 3) * 4;
+  const px3100 = {src: [a[i], a[i + 1], a[i + 2]], dec: [b[i], b[i + 1], b[i + 2]]};
+  return {mae, maxd, worst, edgeMae, px3100};
+}
+
+async function runProbe(mode) {
+  log('=== ' + mode + ' ===');
+  const key = mode === 'variable' ? 'vbr' : mode === 'constant' ? 'cbr' : mode;
+  // The WebGPU pixel test's encoder config (webcodecs_common.js
+  // prepareDecoderSource): no hardwareAcceleration / latencyMode /
+  // contentHint; bitrateMode omitted = VBR.
+  const encoderConfig = {
+    ...CODEC_INFO.config,
+    width: W, height: H,
+    bitrate: BITRATE, framerate: FPS,
+    // Mandate a hardware encoder: with no hardware VEA available the
+    // config is rejected instead of silently falling back to software.
+    hardwareAcceleration: 'prefer-hardware',
+  };
+  if (mode !== 'variable') encoderConfig.bitrateMode = mode;
+  log('encoder config: ' + JSON.stringify(encoderConfig));
+  const supported = await withTimeout(
+      VideoEncoder.isConfigSupported(encoderConfig), 30000, 'isConfigSupported');
+  log('isConfigSupported: ' + JSON.stringify(supported));
+  if (!supported.supported) {
+    document.getElementById('st_' + key).textContent = 'config not supported';
+    return null;
+  }
+
+  // The pixel test's decoder config: minimal, replaced by the encoder's
+  // decoderConfig metadata with the acceleration forced. The decoder runs
+  // live, and every decoded frame is closed immediately - keeping decoded
+  // frames alive exhausts the hardware decoder's texture pool and stalls
+  // the decode (~18 frames in).
+  const chunks = [];
+  let decodedCount = 0;
+  let frame0Stats = null;
+  const cvRef = document.getElementById('cv_ref');
+  cvRef.width = W; cvRef.height = H;
+  const refCtx = cvRef.getContext('2d', {colorSpace: 'srgb'});
+  drawPattern(refCtx, 0);
+  const decoder = new VideoDecoder({
+    output: (f) => {
+      decodedCount++;
+      if (decodedCount === 1) {
+        const cv = document.getElementById('cv_' + key);
+        cv.width = W; cv.height = H;
+        cv.getContext('2d').drawImage(f, 0, 0);
+        frame0Stats = diffStats(f, refCtx);
+      }
+      f.close();
+      if (decodedCount % 10 === 0 || decodedCount === 1) {
+        log('decoded frame ' + decodedCount);
+      }
+    },
+    error: (e) => log('decoder error: ' + e),
+  });
+  const encoder = new VideoEncoder({
+    output: (chunk, metadata) => {
+      const data = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(data);
+      window._chunks = chunks;
+      chunks.push({type: chunk.type, timestamp: chunk.timestamp,
+                   duration: chunk.duration, data});
+      if (metadata.decoderConfig && decoder.state === 'unconfigured') {
+        // The pixel test's recipe: take the metadata config, force the
+        // acceleration preference.
+        const cfg = {...metadata.decoderConfig,
+                     hardwareAcceleration: 'prefer-hardware'};
+        decoder.configure(cfg);
+        log('decoder configured (live)');
+      }
+      if (decoder.state === 'configured') {
+        decoder.decode(chunk);
+      }
+    },
+    error: (e) => log('encoder error: ' + e),
+  });
+  encoder.configure(encoderConfig);
+
+  const ref = new OffscreenCanvas(W, H);
+  const rctx = ref.getContext('2d', {colorSpace: 'srgb'});
+  const FRAMES = 40;
+  // Frame cadence mirrors ArrayBufferSource (60 fps timestamps); the
+  // pacing keeps the decoder's input drip-fed instead of burst (a burst
+  // wedges Chromium's HEVC decode mid-stream).
+  let frameIdx = 0;
+  const nextFrame = () => {
+    if (frameIdx >= FRAMES) return;
+    drawPattern(rctx, frameIdx);
+    const vf = new VideoFrame(ref, {timestamp: frameIdx * 16666});
+    // The pixel test encodes every frame with keyFrame: false.
+    encoder.encode(vf, {keyFrame: false});
+    vf.close();
+    frameIdx++;
+    if (encoder.encodeQueueSize < 2) {
+      nextFrame();
+    } else {
+      setTimeout(nextFrame, 1000 / FPS);
+    }
+  };
+  nextFrame();
+  let lastDecoded = 0;
+  let lastLogTime = performance.now();
+  const decInterval = setInterval(() => {
+    if (decodedCount > lastDecoded) {
+      lastDecoded = decodedCount;
+      lastLogTime = performance.now();
+    } else if (decodedCount < FRAMES &&
+               performance.now() - lastLogTime > 10000) {
+      log('DECODE STALLED at frame ' + decodedCount);
+      lastLogTime = performance.now();
+    }
+  }, 250);
+  await new Promise((resolve) => {
+    const t = setInterval(() => {
+      if (decodedCount >= FRAMES) { clearInterval(t); resolve(); }
+    }, 100);
+  });
+  clearInterval(decInterval);
+  await encoder.flush();
+  log('encoder flush done, chunks=' + chunks.length);
+  log('decoded ' + decodedCount + ' frames, first chunk ' +
+      (chunks[0] ? chunks[0].data.length : 0) + ' bytes');
+
+  const s = frame0Stats;
+  document.getElementById('st_' + key).textContent =
+      'MAE=' + s.mae.toFixed(3) + '  MAX=' + s.maxd + ' @(' + s.worst.x + ',' +
+      s.worst.y + ')\n' +
+      'pixel(3,100): src RGB(' + s.px3100.src + ') -> dec RGB(' +
+      s.px3100.dec + ')\n' +
+      'edge MB (x0-15,y96-111) MAE=' + s.edgeMae.toFixed(3);
+  document.getElementById('st_ref').textContent =
+      'pixel(3,100) = RGB(' + s.px3100.src + ')';
+  log('>>> ' + mode.toUpperCase() + ' SUMMARY: MAE=' + s.mae.toFixed(3) +
+      ' edgeMB_MAE=' + s.edgeMae.toFixed(3) +
+      ' px(3,100)=' + JSON.stringify(s.px3100.dec));
+  log('');
+  return s;
+}
+
+async function runAll() {
+  log('browser: ' + navigator.userAgent);
+  log('start: ' + new Date().toISOString());
+  try {
+    let vbr = null, cbr = null;
+    if (MODE !== 'constant') vbr = await runProbe('variable');
+    if (MODE !== 'variable') cbr = await runProbe('constant');
+    if (!vbr && !cbr) {
+      log('DONE (' + CODEC_INFO.label +
+          '). No hardware encoder for this config on this device ' +
+          '(isConfigSupported: false).');
+    } else {
+      log('DONE (' + CODEC_INFO.label + '). VBR MAE=' +
+          (vbr ? vbr.mae.toFixed(3) : 'skipped') + ' vs CBR MAE=' +
+          (cbr ? cbr.mae.toFixed(3) : 'skipped') +
+          '. On NVIDIA the VBR edge MB (the yellow/blue boundary at the ' +
+          'left edge) shows a washed-out band that CBR does not.');
+    }
+  } catch (e) {
+    log('FAILED: ' + e);
+  }
+}
+
+runAll();
+</script>
+</body>
+</html>
