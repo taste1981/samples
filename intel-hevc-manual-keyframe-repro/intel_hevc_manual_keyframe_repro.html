@@ -33,11 +33,11 @@ them with the report.
 </p>
 <div id="banner"></div>
 <p>
-<button onclick="runPreset('minimal')">minimal trigger (4 frames)</button>
-<button onclick="runPreset('minimal3x')">minimal x3</button>
-<button onclick="runPreset('singleK')">single keyframe chain (control)</button>
-<button onclick="runPreset('l1t2emu')">l1t2-emu phase (8 frames)</button>
-<button onclick="runPreset('control')">no manual refs (control)</button>
+<button onclick="clearTimeout(autoTimer); runPreset('minimal')">minimal trigger (4 frames)</button>
+<button onclick="clearTimeout(autoTimer); runPreset('minimal3x')">minimal x3</button>
+<button onclick="clearTimeout(autoTimer); runPreset('singleK')">single keyframe chain (control)</button>
+<button onclick="clearTimeout(autoTimer); runPreset('l1t2emu')">l1t2-emu phase (8 frames)</button>
+<button onclick="clearTimeout(autoTimer); runPreset('control')">no manual refs (control)</button>
 </p>
 <pre id="log"></pre>
 <div id="frames" style="display:flex;gap:16px;flex-wrap:wrap;margin-top:8px"></div>
@@ -57,6 +57,7 @@ const showBanner = (ok, text) => {
   banner.textContent = text;
   banner.style.display = 'block';
 };
+let running = false;
 
 const W = 1280, H = 720, FPS = 30, BITRATE = 4_000_000;
 // Bare registered codec string (the CI suite's form). The container-prefixed
@@ -179,6 +180,24 @@ async function settleBufferCount(encoder) {
 }
 
 async function runPreset(name) {
+  // Re-entrancy guard: the page auto-runs 'minimal' on load, so a button
+  // click during that run must not start a second concurrent run (their
+  // log lines and frame panels would interleave and look doubled).
+  if (running) {
+    log(`(ignored '${name}' — a run is already in progress)`, 'run');
+    return;
+  }
+  running = true;
+  document.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+  try {
+    await runPresetInner(name);
+  } finally {
+    running = false;
+    document.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+  }
+}
+
+async function runPresetInner(name) {
   const plan = PRESETS[name];
   document.getElementById('log').innerHTML = '';
   banner.style.display = 'none';
@@ -403,7 +422,10 @@ async function runPreset(name) {
 
 // Auto-run the minimal trigger on load (the ?preset= param overrides).
 const presetParam = new URLSearchParams(location.search).get('preset');
-setTimeout(() => runPreset(PRESETS[presetParam] ? presetParam : 'minimal'), 300);
+const autoTimer = setTimeout(
+  () => runPreset(PRESETS[presetParam] ? presetParam : 'minimal'),
+  300,
+);
 </script>
 </body>
 </html>
