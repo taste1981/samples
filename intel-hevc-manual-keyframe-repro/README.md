@@ -22,13 +22,14 @@ needs the equivalent fix.
 **Run:**
 
 ```
-chrome.exe --enable-experimental-web-platform-features \
+chrome.exe --enable-experimental-web-platform-features --no-sandbox \
   https://taste1981.github.io/samples/intel-hevc-manual-keyframe-repro/intel_hevc_manual_keyframe_repro.html
 ```
 
-Add `--enable-logging --log-file=%TEMP%\chrome_d3d12_enc.log --vmodule=*d3d12*=2`
-and attach the log with the report (any `D3D12VEA error` lines are relevant;
-the defect is expected to be silent).
+`--no-sandbox` lets the GPU process load unsigned/in-development driver
+builds. Add `--enable-logging --log-file=%TEMP%\chrome_d3d12_enc.log
+--vmodule=*d3d12*=2` and attach the log with the report (any `D3D12VEA
+error` lines are relevant; the defect is expected to be silent).
 
 Presets: minimal trigger (K→0, P refs{0}→1, K→0, P refs{0}→1 — the first P
 healthy, the second P ~17 dB), minimal×3, the CI suite's l1t2-emu phase
