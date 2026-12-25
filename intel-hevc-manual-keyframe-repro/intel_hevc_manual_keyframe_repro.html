@@ -24,12 +24,9 @@
 <p>
 Run with Chrome (Canary &gt;= 159) launched like this (WebCodecs manual reference
 control needs the experimental runtime feature; --no-sandbox lets the GPU
-process load unsigned/in-development drivers; the log file captures the
-GPU-process D3D12VEA lines):<br>
-<span style="color:#9cf">chrome.exe --enable-experimental-web-platform-features --no-sandbox --enable-logging --log-file=%TEMP%\chrome_d3d12_enc.log --vmodule=*d3d12*=2</span>
-then open this page. When the run is done, grep the log for
-<b style="color:#f88">error</b> lines next to <b>d3d12_video_encode</b> and attach
-them with the report.
+process load unsigned/in-development drivers):<br>
+<span style="color:#9cf">chrome.exe --enable-experimental-web-platform-features --no-sandbox</span>
+then open this page and pick a preset.
 </p>
 <div id="banner"></div>
 <p>
@@ -394,7 +391,7 @@ async function runPresetInner(name) {
     const bad = verdicts.filter((v) => !v.key && v.q.psnrDb < 20).length;
     if (verdicts[0].q.psnrDb >= 24 && firstP && firstP.q.psnrDb >= 24 &&
         afterK2 && afterK2.q.psnrDb < 20) {
-      showBanner(false, 'REPRODUCED: first P after the first keyframe is healthy, first P after the second keyframe predicts from the wrong picture (' + afterK2.q.psnrDb.toFixed(1) + ' dB). Attach chrome_d3d12_enc.log with this page.');
+      showBanner(false, 'REPRODUCED: first P after the first keyframe is healthy, first P after the second keyframe predicts from the wrong picture (' + afterK2.q.psnrDb.toFixed(1) + ' dB).');
     } else {
       showBanner(true, 'NOT reproduced: frame quality stayed healthy (' + bad + ' broken P frames).');
     }
