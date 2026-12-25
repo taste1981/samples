@@ -40,6 +40,7 @@ them with the report.
 <button onclick="runPreset('control')">no manual refs (control)</button>
 </p>
 <pre id="log"></pre>
+<div id="frames" style="display:flex;gap:16px;flex-wrap:wrap;margin-top:8px"></div>
 
 <script>
 'use strict';
@@ -181,6 +182,37 @@ async function runPreset(name) {
   const plan = PRESETS[name];
   document.getElementById('log').innerHTML = '';
   banner.style.display = 'none';
+  // Input vs decoded-output panels (minimal trigger only — one column per
+  // frame: the regenerated source pattern on top, the decoded frame below).
+  const framesEl = document.getElementById('frames');
+  framesEl.innerHTML = '';
+  const panels = [];
+  if (name === 'minimal') {
+    const head = document.createElement('h3');
+    head.className = 'head';
+    head.textContent = 'Input vs decoded output (top = source pattern, bottom = decoded frame)';
+    framesEl.appendChild(head);
+    const row = document.createElement('div');
+    row.style.display = 'flex';
+    row.style.gap = '16px';
+    framesEl.appendChild(row);
+    for (const f of plan) {
+      const col = document.createElement('div');
+      const cin = document.createElement('canvas');
+      cin.width = W / 4; cin.height = H / 4;
+      cin.style.border = '1px solid #444';
+      cin.getContext('2d').scale(0.25, 0.25); // pattern draws at full 1280x720
+      const cout = document.createElement('canvas');
+      cout.width = W / 4; cout.height = H / 4;
+      cout.style.border = '1px solid #444';
+      const label = document.createElement('div');
+      label.style.color = '#ddd';
+      label.textContent = `frame ?  ${f.key ? 'K ->' + f.upd : `P refs{${f.refs.join(',')}} ->${f.upd}`}`;
+      col.append(cin, cout, label);
+      row.appendChild(col);
+      panels.push({ cin, cout, label });
+    }
+  }
   log(`preset: ${name}`, 'head');
   if (typeof VideoEncoder === 'undefined') {
     log('VideoEncoder is not defined — page is not a secure context.', 'frame-bad');
@@ -322,6 +354,15 @@ async function runPreset(name) {
       (good ? '' : '   <-- below floor'),
       f.key ? 'frame-key' : (good ? 'frame-good' : 'frame-bad'),
     );
+    if (panels[i]) {
+      // Paint the source pattern (top) and the decoded frame (bottom).
+      drawPattern(panels[i].cin.getContext('2d'), i);
+      panels[i].cout.getContext('2d').drawImage(
+        results[i], 0, 0, panels[i].cout.width, panels[i].cout.height);
+      panels[i].label.textContent =
+        `frame ${i} ${desc}  PSNR ${q.psnrDb.toFixed(2)} dB  MAE ${q.mae.toFixed(1)}`;
+      panels[i].label.style.color = good ? '#8f8' : '#f88';
+    }
     results[i].close();
   }
 
