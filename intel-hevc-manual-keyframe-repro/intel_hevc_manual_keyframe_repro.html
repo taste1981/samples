@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Intel HEVC manual-ref wrong-prediction repro (D3D12 VEA)</title>
+<style>
+  body { font-family: Consolas, monospace; background: #111; color: #ddd; margin: 0; padding: 16px; }
+  #banner { padding: 12px 16px; border-radius: 6px; font-weight: bold; margin-bottom: 12px; display: none; }
+  #banner.ok { background: #1d3a1d; color: #7f7; border: 1px solid #2f5; }
+  #banner.bad { background: #3a1d1d; color: #f77; border: 1px solid #f55; }
+  pre { white-space: pre-wrap; }
+  .run { color: #9cf; }
+  .frame-good { color: #8f8; }
+  .frame-bad { color: #f88; }
+  .frame-key { color: #fd8; }
+  .head { color: #eee; }
+  hr { border-color: #333; }
+  button { font: inherit; background: #234; color: #cef; border: 1px solid #456; border-radius: 4px; padding: 6px 10px; margin: 4px 6px 4px 0; cursor: pointer; }
+  button:hover { background: #345; }
+</style>
+</head>
+<body>
+<h3 class="head">Intel HEVC manual-reference wrong prediction — D3D12 VEA repro</h3>
+<p>
+Run with Chrome (Canary &gt;= 159) launched like this (WebCodecs manual reference
+control needs the experimental runtime feature; the log file captures the
+GPU-process D3D12VEA lines):<br>
+<span style="color:#9cf">chrome.exe --enable-experimental-web-platform-features --enable-logging --log-file=%TEMP%\chrome_d3d12_enc.log --vmodule=*d3d12*=2</span>
+then open this page. When the run is done, grep the log for
+<b style="color:#f88">error</b> lines next to <b>d3d12_video_encode</b> and attach
+them with the report.
+</p>
+<div id="banner"></div>
+<p>
+<button onclick="runPreset('minimal')">minimal trigger (4 frames)</button>
+<button onclick="runPreset('minimal3x')">minimal x3</button>
+<button onclick="runPreset('singleK')">single keyframe chain (control)</button>
+<button onclick="runPreset('l1t2emu')">l1t2-emu phase (8 frames)</button>
+<button onclick="runPreset('control')">no manual refs (control)</button>
+</p>
+<pre id="log"></pre>
+
+<script>
+'use strict';
+const log = (msg, cls) => {
+  const el = document.getElementById('log');
+  const line = document.createElement('div');
+  line.className = cls || '';
+  line.textContent = msg;
+  el.appendChild(line);
+};
+const banner = document.getElementById('banner');
+const showBanner = (ok, text) => {
+  banner.className = ok ? 'ok' : 'bad';
+  banner.textContent = text;
+  banner.style.display = 'block';
+};
+
+const W = 1280, H = 720, FPS = 30, BITRATE = 4_000_000;
+const CODEC = 'video/mp4;codecs=hvc1.1.6.L120.90';
+
+// ---- The test pattern (same as the CI suite's drawPattern): three 16-px
+// vertical bars moving 5 px/frame over a dithered gradient (period 64),
+// plus a static checkerboard strip. A decoder stuck on a stale reference
+// shows up as a large per-frame PSNR drop. --------------------------------
+function mulberry32(seed) {
+  let t = seed >>> 0;
+  return function () {
+    t = (t + 0x6d2b79f5) >>> 0;
+    let r = Math.imul(t ^ (t >>> 15), 1 | t);
+    r = (r + Math.imul(r ^ (r >>> 7), 61 | r)) ^ r;
+    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+  };
+}
+let bgCanvas = null;
+function backgroundCanvas() {
+  if (bgCanvas) return bgCanvas;
+  bgCanvas = new OffscreenCanvas(W, H);
+  const ctx = bgCanvas.getContext('2d');
+  const img = ctx.createImageData(W, H);
+  const d = img.data;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const o = (y * W + x) * 4;
+      const bx = x >> 3, by = y >> 3;
+      const n = (mulberry32((bx * 0x85ebca6b + by * 0x27d4eb2f) >>> 0)() * 32) | 0;
+      const gx = Math.round((140 * x) / W);
+      const gy = Math.round((100 * y) / H);
+      d[o] = gx + 30 + n - 16;
+      d[o + 1] = gy + 50 + n - 16;
+      d[o + 2] = 120 - gx / 2 + gy / 2 + n - 16;
+      d[o + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return bgCanvas;
+}
+function drawPattern(ctx, frameIndex) {
+  ctx.drawImage(backgroundCanvas(), 0, 0);
+  const shift = (frameIndex * 5) % 64;
+  const barColors = ['rgb(180,90,90)', 'rgb(90,170,90)', 'rgb(90,90,180)'];
+  for (let band = 0; band < 3; band++) {
+    ctx.fillStyle = barColors[band];
+    for (let x = band * 16 + shift; x < W; x += 64) ctx.fillRect(x, 0, 16, H);
+  }
+  ctx.fillStyle = 'rgb(90,180,190)';
+  for (let y = H - 96; y < H; y += 32)
+    for (let x = ((y / 32) % 2) * 32; x < W; x += 64) ctx.fillRect(x, y, 32, 32);
+}
+function psnrMae(frame, frameIndex) {
+  const cvs = new OffscreenCanvas(W, H);
+  const ctx = cvs.getContext('2d');
+  drawPattern(ctx, frameIndex);
+  const src = ctx.getImageData(0, 0, W, H).data;
+  ctx.drawImage(frame, 0, 0);
+  const dst = ctx.getImageData(0, 0, W, H).data;
+  const margin = 2;
+  let sumSq = 0, sumAbs = 0, n = 0;
+  for (let y = margin; y < H - margin; y++) {
+    for (let x = margin; x < W - margin; x++) {
+      const o = (y * W + x) * 4;
+      for (let c = 0; c < 3; c++) {
+        const diff = src[o + c] - dst[o + c];
+        sumSq += diff * diff;
+        sumAbs += Math.abs(diff);
+        n++;
+      }
+    }
+  }
+  const mse = sumSq / n;
+  return {
+    psnrDb: mse === 0 ? Infinity : 10 * Math.log10((255 * 255) / mse),
+    mae: sumAbs / n,
+  };
+}
+
+// ---- Frame plans. Entries: {key, refs:[], upd:N} — buffer ids are the
+// WebCodecs manual-mode buffer ids. --------------------------------------
+const P01 = { key: false, refs: [0], upd: 1 };   // predict from 0, write 1
+const P00 = { key: false, refs: [0], upd: 0 };   // predict from 0, write 0
+const K0 = { key: true, refs: [], upd: 0 };
+const PRESETS = {
+  // The minimal trigger from the ARL hevc-manual-stress run: the first P
+  // after the FIRST keyframe encodes fine (~25-30 dB); the first P after
+  // the SECOND keyframe is predicted wrong (~17-18 dB, no motion vectors).
+  minimal: [K0, P01, K0, P01],
+  minimal3x: [K0, P01, K0, P01, K0, P01, K0, P01],
+  // Control: one keyframe then a chain of P frames, all referencing slot 0
+  // with alternating writes — no second keyframe. Expects every frame good.
+  singleK: [K0, P01, P00, P01, P00, P01, P00, P01],
+  // The suite's l1t2-emu phase: keyframe + 7 P frames, all refs{0}, writes
+  // alternate 1/0. On ARL this decays 17.7 -> 14.5 -> 12.3 dB.
+  l1t2emu: [K0, P01, P00, P01, P00, P01, P00, P01],
+  // Control: the same frame count with the encoder's OWN reference
+  // management (no scalabilityMode:'manual', no per-frame refs).
+  control: 'control',
+};
+
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+async function settleBufferCount(encoder) {
+  // The real buffer count lands ~100-500 ms after configure; poll 3 s and
+  // take the trailing value.
+  let count = null;
+  const t0 = performance.now();
+  while (performance.now() - t0 < 3000) {
+    try {
+      const bufs = await encoder.getAllFrameBuffers();
+      count = bufs.length;
+    } catch (e) { /* not ready yet */ }
+    await sleep(50);
+  }
+  return count;
+}
+
+async function runPreset(name) {
+  const plan = PRESETS[name];
+  document.getElementById('log').innerHTML = '';
+  banner.style.display = 'none';
+  log(`preset: ${name}`, 'head');
+  if (typeof VideoEncoder === 'undefined') {
+    log('VideoEncoder is not defined — page is not a secure context.', 'frame-bad');
+    return;
+  }
+  const manual = plan !== 'control';
+  const frames = manual ? plan : [
+    K0, P01, P00, P01, P00, P01, P00, P01,
+  ];
+  const cfg = {
+    codec: CODEC,
+    width: W,
+    height: H,
+    bitrate: BITRATE,
+    framerate: FPS,
+    latencyMode: 'quality',
+    hardwareAcceleration: 'prefer-hardware',
+    ...(manual ? { scalabilityMode: 'manual' } : {}),
+  };
+  let supported = false;
+  try { supported = (await VideoEncoder.isConfigSupported(cfg)).supported; } catch (e) {}
+  if (!supported) {
+    log(`isConfigSupported rejected the config (${CODEC}${manual ? ', manual' : ''}) — cannot run on this GPU.`, 'frame-bad');
+    return;
+  }
+
+  const chunks = [];
+  let encodeError = null;
+  const encoder = new VideoEncoder({
+    output: (chunk) => chunks.push(chunk),
+    error: (e) => { encodeError = e; },
+  });
+  encoder.configure(cfg);
+  let bufs = [];
+  if (manual) {
+    const count = await settleBufferCount(encoder);
+    if (count === null || count < 2) {
+      log(`getAllFrameBuffers did not report >= 2 buffers (got ${count}) — manual refs cannot run.`, 'frame-bad');
+      return;
+    }
+    try { bufs = await encoder.getAllFrameBuffers(); } catch (e) {
+      log('getAllFrameBuffers threw: ' + e, 'frame-bad');
+      return;
+    }
+    log(`manual buffer count: ${bufs.length}`);
+  }
+
+  const cvs = new OffscreenCanvas(W, H);
+  const ctx = cvs.getContext('2d');
+  for (let i = 0; i < frames.length; i++) {
+    const f = frames[i];
+    drawPattern(ctx, i);
+    const frame = new VideoFrame(cvs, { timestamp: i * 1000, duration: Math.round(1e6 / FPS) });
+    const options = manual
+      ? (f.key
+          ? { keyFrame: true, updateBuffer: bufs[f.upd] }
+          : { referenceBuffers: f.refs.map((r) => bufs[r]), updateBuffer: bufs[f.upd] })
+      : (f.key ? { keyFrame: true } : {});
+    try { encoder.encode(frame, options); } finally { frame.close(); }
+    if (encodeError) { log(`encode error at frame ${i}: ${encodeError}`, 'frame-bad'); return; }
+  }
+  try { await encoder.flush(); } catch (e) {
+    log('flush failed: ' + e, 'frame-bad');
+    return;
+  }
+  encoder.close();
+  if (encodeError) { log('encoder error: ' + encodeError, 'frame-bad'); return; }
+  log(`encoded ${chunks.length} chunks`, 'run');
+
+  // Decode back and compare each frame against the regenerated pattern.
+  const decoder = new VideoDecoder({
+    output: (f) => results.push(f),
+    error: (e) => { decodeError = e; },
+  });
+  const results = [];
+  let decodeError = null;
+  const dcfg = {
+    codec: CODEC,
+    hardwareAcceleration: 'prefer-hardware',
+    ...(manual ? {} : {}),
+  };
+  let dSupported = false;
+  try { dSupported = (await VideoDecoder.isConfigSupported(dcfg)).supported; } catch (e) {}
+  if (!dSupported) { log('decoder config unsupported', 'frame-bad'); return; }
+  decoder.configure(dcfg);
+  chunks.sort((a, b) => a.timestamp - b.timestamp);
+  for (const c of chunks) decoder.decode(c);
+  try { await decoder.flush(); } catch (e) { log('decoder flush failed: ' + e, 'frame-bad'); return; }
+  decoder.close();
+  if (decodeError) { log('decoder error: ' + decodeError, 'frame-bad'); return; }
+
+  const verdicts = [];
+  results.sort((a, b) => a.timestamp - b.timestamp);
+  for (let i = 0; i < results.length; i++) {
+    const q = psnrMae(results[i], i);
+    const f = frames[i];
+    const desc = manual
+      ? (f.key ? 'K ->' + f.upd : `P refs{${f.refs.join(',')}} ->${f.upd}`)
+      : (f.key ? 'K (auto refs)' : 'P (auto refs)');
+    const good = q.psnrDb >= 24;
+    verdicts.push({ i, q, good, desc });
+    log(
+      `frame ${String(i).padStart(2)}  ${desc.padEnd(18)}  PSNR ${q.psnrDb.toFixed(2).padStart(6)} dB  MAE ${q.mae.toFixed(1).padStart(6)}` +
+      (good ? '' : '   <-- below floor'),
+      f.key ? 'frame-key' : (good ? 'frame-good' : 'frame-bad'),
+    );
+    results[i].close();
+  }
+
+  // Verdict per preset.
+  if (name === 'minimal' || name === 'minimal3x') {
+    // Trigger signature: first P after the FIRST keyframe healthy, first P
+    // after the SECOND keyframe broken.
+    const firstP = verdicts[1];
+    const afterK2 = verdicts[3];
+    const bad = verdicts.filter((v) => !v.key && v.q.psnrDb < 20).length;
+    if (verdicts[0].q.psnrDb >= 24 && firstP && firstP.q.psnrDb >= 24 &&
+        afterK2 && afterK2.q.psnrDb < 20) {
+      showBanner(false, 'REPRODUCED: first P after the first keyframe is healthy, first P after the second keyframe predicts from the wrong picture (' + afterK2.q.psnrDb.toFixed(1) + ' dB). Attach chrome_d3d12_enc.log with this page.');
+    } else {
+      showBanner(true, 'NOT reproduced: frame quality stayed healthy (' + bad + ' broken P frames).');
+    }
+  } else if (name === 'singleK') {
+    const bad = verdicts.filter((v) => !v.key && v.q.psnrDb < 20).length;
+    showBanner(bad === 0,
+      bad === 0
+        ? 'Control OK: a single keyframe chain encodes healthy — the SECOND keyframe is part of the trigger.'
+        : 'Unexpected: broken frames even without a second keyframe — the trigger is narrower than expected.');
+  } else if (name === 'control') {
+    const bad = verdicts.filter((v) => !v.key && v.q.psnrDb < 20).length;
+    showBanner(bad === 0,
+      bad === 0
+        ? 'Control OK: the encoder\'s own reference management is healthy — the defect is specific to the manual reference path.'
+        : 'Unexpected: the non-manual control also shows bad frames — the defect is not specific to manual refs.');
+  } else if (name === 'l1t2emu') {
+    const ps = verdicts.slice(1).map((v) => v.q.psnrDb);
+    const broken = ps.filter((p) => p < 24).length;
+    showBanner(broken > 0,
+      broken === 0
+        ? 'l1t2-emu phase healthy on this GPU/driver.'
+        : `REPRODUCED: ${broken}/7 P frames below the floor (${ps.map((p) => p.toFixed(1)).join(', ')} dB) — the 17.7 -> 14.5 -> 12.3 decay shape from the ARL run.`);
+  }
+}
+
+// Auto-run the minimal trigger on load (the ?preset= param overrides).
+const presetParam = new URLSearchParams(location.search).get('preset');
+setTimeout(() => runPreset(PRESETS[presetParam] ? presetParam : 'minimal'), 300);
+</script>
+</body>
+</html>
