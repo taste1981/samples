@@ -35,6 +35,7 @@ then open this page and pick a preset.
 <button onclick="runPreset('minimal')">minimal trigger (4 frames)</button>
 <button onclick="runPreset('minimal3x')">minimal x3</button>
 <button onclick="runPreset('slot0self')">slot0 self-ref control (4 frames)</button>
+<button onclick="runPreset('dualref')">dual-ref trigger (4 frames)</button>
 <button onclick="runPreset('singleK')">single keyframe chain (control)</button>
 <button onclick="runPreset('l1t2emu')">l1t2-emu phase (8 frames)</button>
 <button onclick="runPreset('control')">no manual refs (control)</button>
@@ -359,6 +360,17 @@ const PRESETS = {
   // cannot fire. Healthy on all drivers isolates the trigger to the
   // second slot.
   slot0self: [K0, P00, K0, P00],
+  // Second defect class: dual-reference P frames. Both slots are updated
+  // after the keyframe first (refs must point at slots updated at or
+  // after the most recent keyframe), then two dual-ref frames — ascending
+  // {0,1} and non-ascending {1,0}. The ARL run mispredicts these (13-18
+  // dB) while the single-ref frame stays healthy.
+  dualref: [
+    K0,
+    P01,
+    { key: false, refs: [0, 1], upd: 0 },
+    { key: false, refs: [1, 0], upd: 1 },
+  ],
   // Control: one keyframe then a chain of P frames, all referencing slot 0
   // with alternating writes — no second keyframe. Expects every frame good.
   singleK: [K0, P01, P00, P01, P00, P01, P00, P01],
@@ -418,7 +430,7 @@ async function runPresetInner(name) {
   const framesEl = document.getElementById('frames');
   framesEl.innerHTML = '';
   const panels = [];
-  if (name === 'minimal' || name === 'slot0self') {
+  if (name === 'minimal' || name === 'slot0self' || name === 'dualref') {
     const head = document.createElement('h3');
     head.className = 'head';
     head.textContent = 'Input vs decoded output (top = source pattern, bottom = decoded frame)';
@@ -642,6 +654,16 @@ async function runPresetInner(name) {
       bad === 0
         ? 'Control OK: slot-0 self-referencing P frames stay healthy after the second keyframe — the defect needs the P frame to write the OTHER DPB slot.'
         : 'Unexpected: even slot-0 self-refs break after the second keyframe — the trigger is broader than the slot-1 bookkeeping.');
+  } else if (name === 'dualref') {
+    const singleRef = verdicts[1];
+    const dualRefs = verdicts.slice(2);
+    const badDual = dualRefs.filter((v) => v.q.psnrDb < 20).length;
+    showBanner(badDual === 0,
+      badDual === 0
+        ? 'Control OK: dual-reference P frames ({0,1} and {1,0}) are healthy — the dual-ref class is not reproduced on this driver.'
+        : `REPRODUCED (dual-ref class): ${badDual}/2 dual-reference P frames mispredict ` +
+          `(${dualRefs.map((v) => v.q.psnrDb.toFixed(1)).join(', ')} dB) while the single-ref frame is healthy ` +
+          `(${singleRef.q.psnrDb.toFixed(1)} dB).`);
   } else if (name === 'singleK') {
     const bad = verdicts.filter((v) => !v.key && v.q.psnrDb < 20).length;
     showBanner(bad === 0,
