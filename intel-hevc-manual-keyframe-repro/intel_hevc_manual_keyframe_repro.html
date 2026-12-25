@@ -36,6 +36,11 @@ then open this page and pick a preset.
 <button onclick="runPreset('l1t2emu')">l1t2-emu phase (8 frames)</button>
 <button onclick="runPreset('control')">no manual refs (control)</button>
 </p>
+<p style="color:#8ab">
+Legend: <b>K</b> = keyframe · <b>P</b> = inter frame · <b>ref slot{a,b}</b> = predict
+from DPB slot(s) a,b (the reference picture slots) · <b>→ write slot n</b> = store the
+new decoded picture into DPB slot n.
+</p>
 <pre id="log"></pre>
 <div id="frames" style="display:flex;gap:16px;flex-wrap:wrap;margin-top:8px"></div>
 
@@ -395,7 +400,7 @@ async function runPresetInner(name) {
       cout.style.border = '1px solid #444';
       const label = document.createElement('div');
       label.style.color = '#ddd';
-      label.textContent = `frame ?  ${f.key ? 'K ->' + f.upd : `P refs{${f.refs.join(',')}} ->${f.upd}`}`;
+      label.textContent = `frame ?  ${f.key ? `K → write slot ${f.upd}` : `P ref slot{${f.refs.join(',')}} → write slot ${f.upd}`}`;
       col.append(cin, cout, label);
       row.appendChild(col);
       panels.push({ cin, cout, label });
@@ -541,13 +546,13 @@ async function runPresetInner(name) {
     const q = psnrMae(results[i], i);
     const f = frames[i];
     const desc = manual
-      ? (f.key ? 'K ->' + f.upd : `P refs{${f.refs.join(',')}} ->${f.upd}`)
+      ? (f.key ? `K → write slot ${f.upd}` : `P ref slot{${f.refs.join(',')}} → write slot ${f.upd}`)
       : (f.key ? 'K (auto refs)' : 'P (auto refs)');
     const good = q.psnrDb >= 24;
     verdicts.push({ i, q, good, desc });
     const qpTxt = perFrameQp ? `  QP ${perFrameQp[i].toFixed(0)}` : '';
     log(
-      `frame ${String(i).padStart(2)}  ${desc.padEnd(18)}  PSNR ${q.psnrDb.toFixed(2).padStart(6)} dB  MAE ${q.mae.toFixed(1).padStart(6)}` + qpTxt +
+      `frame ${String(i).padStart(2)}  ${desc.padEnd(38)}  PSNR ${q.psnrDb.toFixed(2).padStart(6)} dB  MAE ${q.mae.toFixed(1).padStart(6)}` + qpTxt +
       (good ? '' : '   <-- below floor'),
       f.key ? 'frame-key' : (good ? 'frame-good' : 'frame-bad'),
     );
