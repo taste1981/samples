@@ -35,6 +35,7 @@ then open this page and pick a preset.
 <button onclick="runPreset('singleK')">single keyframe chain (control)</button>
 <button onclick="runPreset('l1t2emu')">l1t2-emu phase (8 frames)</button>
 <button onclick="runPreset('control')">no manual refs (control)</button>
+<button id="dumpBtn" onclick="dumpBitstream()" disabled>dump bitstream (.hevc)</button>
 </p>
 <p style="color:#8ab">
 Legend: <b>K</b> = keyframe · <b>P</b> = inter frame · <b>ref slot{a,b}</b> = predict
@@ -60,6 +61,29 @@ const showBanner = (ok, text) => {
   banner.style.display = 'block';
 };
 let running = false;
+let lastChunks = null;
+let lastPresetName = '';
+
+// Download the encoded Annex B stream of the last run (one chunk per frame).
+function dumpBitstream() {
+  if (!lastChunks) return;
+  const parts = [];
+  let total = 0;
+  for (const c of [...lastChunks].sort((a, b) => a.timestamp - b.timestamp)) {
+    const d = new Uint8Array(c.byteLength);
+    c.copyTo(d);
+    parts.push(d);
+    total += d.length;
+  }
+  const name = `hevc-manual-keyframe-${lastPresetName}.hevc`;
+  const blob = new Blob(parts, { type: 'application/octet-stream' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  URL.revokeObjectURL(a.href);
+  log(`dumped ${total} bytes to ${name} (concatenated Annex B chunks, one per frame)`, 'run');
+}
 
 const W = 1280, H = 720, FPS = 30, BITRATE = 4_000_000;
 // Bare registered codec string (the CI suite's form). The container-prefixed
@@ -416,6 +440,18 @@ async function runPresetInner(name) {
   const frames = manual ? plan : [
     K0, P01, P00, P01, P00, P01, P00, P01,
   ];
+  // Manual reference control needs the WebCodecsVideoEncoderBuffers runtime
+  // feature, which Chrome enables with --enable-experimental-web-platform-
+  // features. Without it getAllFrameBuffers() does not exist.
+  if (manual && typeof VideoEncoder.prototype.getAllFrameBuffers !== 'function') {
+    showBanner(false,
+      'Manual reference control is not enabled in this Chrome. Start Chrome with: ' +
+      '--enable-experimental-web-platform-features --no-sandbox');
+    log('getAllFrameBuffers() is not available — the manual reference control ' +
+      'runtime feature is off. Relaunch Chrome with the flags above and reload ' +
+      'this page.', 'frame-bad');
+    return;
+  }
   const cfg = {
     codec: CODEC,
     width: W,
@@ -435,7 +471,9 @@ async function runPresetInner(name) {
   let supported = false;
   try { supported = (await VideoEncoder.isConfigSupported(cfg)).supported; } catch (e) {}
   if (!supported) {
-    log(`isConfigSupported rejected the config (${CODEC}${manual ? ', manual' : ''}) — cannot run on this GPU.`, 'frame-bad');
+    log(`isConfigSupported rejected the config (${CODEC}${manual ? ', manual' : ''}) — cannot run on this GPU.` +
+      (manual ? ' If manual reference control was expected, make sure Chrome was started with ' +
+        '--enable-experimental-web-platform-features --no-sandbox.' : ''), 'frame-bad');
     return;
   }
 
@@ -482,6 +520,9 @@ async function runPresetInner(name) {
   encoder.close();
   if (encodeError) { log('encoder error: ' + encodeError, 'frame-bad'); return; }
   log(`encoded ${chunks.length} chunks`, 'run');
+  lastChunks = chunks;
+  lastPresetName = name;
+  document.getElementById('dumpBtn').disabled = false;
 
   // Per-frame QP from the bitstream (CBR — the QP is only in the stream).
   const perFrameQp = extractPerFrameQp(chunks);
