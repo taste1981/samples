@@ -57,7 +57,10 @@ const showBanner = (ok, text) => {
 };
 
 const W = 1280, H = 720, FPS = 30, BITRATE = 4_000_000;
-const CODEC = 'video/mp4;codecs=hvc1.1.6.L120.90';
+// Bare registered codec string (the CI suite's form). The container-prefixed
+// form ('video/mp4;codecs=hvc1.1.6.L120.90') is rejected by
+// isConfigSupported in Chrome 162.
+const CODEC = 'hvc1.1.6.L120.90';
 
 // ---- The test pattern (same as the CI suite's drawPattern): three 16-px
 // vertical bars moving 5 px/frame over a dithered gradient (period 64),
