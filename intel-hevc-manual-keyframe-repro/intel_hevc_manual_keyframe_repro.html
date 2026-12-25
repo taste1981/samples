@@ -36,7 +36,7 @@ then open this page and pick a preset.
 <button onclick="runPreset('singleK')">single keyframe chain (control)</button>
 <button onclick="runPreset('l1t2emu')">l1t2-emu phase (8 frames)</button>
 <button onclick="runPreset('control')">no manual refs (control)</button>
-<button id="dumpBtn" onclick="dumpBitstream()" disabled>dump bitstream (.hevc)</button>
+<button id="dumpBtn" onclick="dumpBitstream()" style="display:none">dump bitstream (.hevc)</button>
 </p>
 <p style="color:#8ab">
 Legend: <b>K</b> = keyframe · <b>P</b> = inter frame · <b>ref slot{a,b}</b> = predict
@@ -407,6 +407,10 @@ async function runPresetInner(name) {
   const plan = PRESETS[name];
   document.getElementById('log').innerHTML = '';
   banner.style.display = 'none';
+  // The dump button only appears once a run has completed: a new run
+  // invalidates the previous stream.
+  document.getElementById('dumpBtn').style.display = 'none';
+  lastChunks = null;
   // Input vs decoded-output panels (minimal trigger only — one column per
   // frame: the regenerated source pattern on top, the decoded frame below).
   const framesEl = document.getElementById('frames');
@@ -529,7 +533,7 @@ async function runPresetInner(name) {
   log(`encoded ${chunks.length} chunks`, 'run');
   lastChunks = chunks;
   lastPresetName = name;
-  document.getElementById('dumpBtn').disabled = false;
+  document.getElementById('dumpBtn').style.display = '';
 
   // Per-frame QP from the bitstream (CBR — the QP is only in the stream).
   const perFrameQp = extractPerFrameQp(chunks);
