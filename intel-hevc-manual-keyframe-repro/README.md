@@ -43,6 +43,35 @@ the new picture into DPB slot n. The page decodes the stream in-page and
 scores each frame against its regenerated source (the CI suite's 5-px/frame
 bar pattern, so numbers compare directly).
 
+**Second defect — 3-slot GPU crash** (`crashrepro` / `crashfull` presets).
+With the 3-slot manual buffer cap, the suite's 3-slot hevc-manual-stress
+stream crashed the Arc 140T GPU encoder at stream frame 823: `Encoding
+error.` (D3D12VEA error 32), then the encoder wedged — `0x887A0006
+DXGI_ERROR_DEVICE_HUNG` on later operations and `D3D12CreateDevice` failed
+until reboot; every further encode attempt returned `Encoder initialization
+error.` Deterministic at 720p and 1080p, always at the same frame. The
+failing pattern (the crash frame back to the nearest keyframe, replaying the
+suite plan byte-exact):
+
+```
+K -> 0          P refs{0} -> 2    P refs{2} -> 0    P refs{2} -> 0
+P refs{0} -> 2  P refs{2} -> 1    P refs{1,2} -> 0
+P refs{0,1,0} -> 2                <- aliased TRIPLE reference (slot 0 twice)
+P refs{2} -> 1                    <- the driver dies on this frame
+```
+
+The aliased triple is the first reference list of the whole 1000-frame run
+with three entries where one slot repeats; the frame itself still encodes,
+and the fault surfaces on the NEXT submission (deferred device-lost). The
+suspect is the Intel DDI's consolidated FrameIdx indirection collapsing on
+the duplicated list entry and corrupting the recycle table used to resolve
+the next frame's references. `crashrepro` runs the 9-frame window above;
+`crashfull` runs the full 824-frame prefix (0..823) in case the wedge needs
+the long-run DPB history. Both require a build with the 3-slot cap and
+report `ENCODER ERROR at frame N — matches the ARL 3-slot crash signature`
+if the driver dies; on a healthy driver they complete with a "Crash NOT
+reproduced" banner. Run `crashrepro` first.
+
 Expected: Arrow Lake (seen on Arc 140T, Chrome 162). Other vendors report
 "not reproduced" — NVIDIA (TU116, RTX 5090) encodes the same plans
-correctly.
+correctly (the crash presets complete without an encoder error).

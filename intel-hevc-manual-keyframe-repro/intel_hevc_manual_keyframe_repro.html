@@ -36,6 +36,8 @@ then open this page and pick a preset.
 <button onclick="runPreset('minimal3x')">minimal x3</button>
 <button onclick="runPreset('slot0self')">slot0 self-ref control (4 frames)</button>
 <button onclick="runPreset('dualref')">dual-ref trigger (4 frames)</button>
+<button onclick="runPreset('crashrepro')">ARL 3-slot crash pattern (9 frames)</button>
+<button onclick="runPreset('crashfull')">ARL crash full replay (824 frames)</button>
 <button onclick="runPreset('singleK')">single keyframe chain (control)</button>
 <button onclick="runPreset('l1t2emu')">l1t2-emu phase (8 frames)</button>
 <button onclick="runPreset('control')">no manual refs (control)</button>
@@ -347,6 +349,21 @@ function extractPerFrameQp(chunks) {
 const P01 = { key: false, refs: [0], upd: 1 };   // predict from 0, write 1
 const P00 = { key: false, refs: [0], upd: 0 };   // predict from 0, write 0
 const K0 = { key: true, refs: [], upd: 0 };
+
+// Compact plan tokens: 'K0' = keyframe writing slot 0; '01>2' = P frame
+// referencing slots 0 and 1 and writing slot 2 (digits = slot ids; a
+// repeated digit aliases the same slot). Source: a byte-exact replay of
+// the CI suite's 3-slot hevc-manual-stress plan (lib/test-page.js
+// buildStressPhases, n=3, seed 0x59526060) — frames 0..823, the prefix
+// that crashed the ARL driver at frame 823 (encode error -> GPU wedge).
+function expandPlan(tokens) {
+  return tokens.split(' ').map((t) => {
+    if (t[0] === 'K') return { key: true, refs: [], upd: +t[1] };
+    const gt = t.indexOf('>');
+    return { key: false, refs: t.slice(0, gt).split('').map(Number), upd: +t.slice(gt + 1) };
+  });
+}
+const CRASH_PLAN = 'K0 0>1 1>2 K0 0>1 0>0 0>1 0>0 0>1 0>0 0>1 K0 0>1 01>2 01>2 0>0 01>2 0>1 01>2 0>0 01>2 0>1 01>2 K0 0>1 01>2 K0 0>1 01>2 12>0 02>1 01>2 12>0 02>1 01>2 K0 0>2 2>0 0>1 01>2 201>0 0>2 01>2 0>2 0>2 0>2 2>1 K0 0>2 2>0 0>2 02>2 0>2 2>0 2>1 21>0 02>1 1>0 0>1 K0 0>1 01>0 0>2 1>0 1>2 02>0 0>2 0>1 0>2 2>1 12>1 K0 0>2 0>2 2>0 2>0 2>0 2>0 0>1 10>0 1>0 01>2 12>0 K0 0>2 20>1 2>0 20>1 01>2 0>2 0>1 2>1 1>0 01>2 02>1 K0 0>2 0>2 0>2 2>0 0>2 2>0 02>1 1>2 01>2 0>1 2>0 K0 0>1 0>2 0>2 2>0 120>2 2>0 2>0 2>0 2>0 0>1 0>2 K0 0>2 2>1 2>0 1>2 0>1 1>0 122>1 02>1 0>1 1>2 12>2 K0 0>2 02>1 1>0 21>0 10>2 21>0 0>1 0>1 2>1 1>0 0>1 K0 0>1 01>2 2>0 2>0 10>2 0>2 0>2 2>0 2>0 2>1 0>1 K0 0>1 1>0 0>1 01>2 22>0 11>0 1>0 0>2 0>1 10>2 10>2 K0 0>1 0>2 02>1 21>0 12>0 01>2 0>1 12>0 1>2 1>0 2>0 K0 0>1 1>0 1>0 0>1 1>0 0>1 10>2 1>0 0>1 11>2 120>1 K0 0>1 1>1 0>1 0>2 2>1 1>0 10>2 12>0 02>1 00>2 0>1 K0 0>2 0>2 2>0 2>2 2>0 02>0 2>0 2>0 0>1 0>1 1>0 K0 0>1 1>1 1>0 0>2 1>0 20>1 2>0 20>1 1>0 1>0 1>2 K0 0>1 10>0 01>2 0>2 10>2 0>2 0>2 2>1 21>0 01>1 012>2 K0 0>1 1>0 10>1 1>2 1>0 12>0 1>2 2>2 02>1 12>0 02>2 K0 0>2 2>0 2>0 0>2 0>2 2>1 1>0 0>2 0>1 1>2 120>0 K0 0>2 0>0 0>2 0>2 0>2 2>0 0>2 2>0 22>2 2>0 20>2 K0 0>2 20>1 0>2 102>0 01>0 21>0 0>2 0>1 2>1 21>0 0>2 K0 0>1 1>0 1>0 1>0 10>2 2>0 20>2 2>0 0>2 2>0 0>2 K0 0>2 0>2 0>2 2>0 02>1 0>1 1>2 1>2 1>2 2>1 2>1 K0 0>2 0>2 0>2 20>1 2>1 21>0 0>1 1>0 0>1 01>2 21>0 K0 0>2 02>2 2>0 2>0 0>2 2>0 02>1 12>0 02>0 1>0 0>2 K0 0>1 0>1 1>0 0>1 10>1 1>0 1>2 22>1 21>0 21>0 11>1 K0 0>2 2>2 2>1 0>1 1>2 2>1 12>2 2>0 12>0 10>2 20>0 K0 0>2 20>1 0>1 02>1 12>0 0>1 0>1 0>1 10>2 11>0 02>1 K0 0>1 1>2 21>0 01>2 11>2 0>2 0>2 2>1 1>2 1>2 2>0 K0 0>1 1>0 1>0 0>1 1>0 1>0 0>1 01>2 1>2 1>0 210>2 K0 0>2 2>0 20>0 20>0 2>0 0>1 0>1 01>2 2>0 210>2 10>2 K0 0>1 0>1 0>1 1>0 1>0 1>1 1>0 0>1 0>0 01>2 21>0 K0 0>2 0>2 2>0 0>2 20>1 21>0 0>2 22>1 012>2 12>0 210>0 K0 0>1 1>0 01>2 2>0 201>1 0>0 10>0 1>1 1>0 10>2 10>0 K0 0>2 0>2 20>0 02>1 2>0 02>1 0>1 10>2 0>1 2>1 2>1 K0 0>1 1>0 0>1 11>2 12>2 12>0 1>2 2>0 00>2 2>0 0>1 K0 0>1 1>2 00>1 2>1 21>0 20>1 1>0 1>2 01>2 21>0 2>1 K0 0>2 20>1 1>2 10>2 2>1 12>0 20>1 012>2 1>0 2>1 21>0 K0 0>1 1>0 01>1 0>2 12>0 1>1 0>2 21>0 12>0 20>1 2>0 K0 0>1 01>1 1>0 1>0 10>2 2>0 0>2 02>1 22>0 2>0 1>0 K0 0>1 1>2 1>0 210>2 2>1 0>2 0>2 1>2 2>0 02>1 02>1 K0 0>1 10>1 1>0 1>0 1>1 1>0 0>1 0>1 10>2 2>1 2>1 K0 0>2 2>0 2>1 2>0 22>1 10>1 1>0 1>0 0>1 0>1 1>1 K0 0>2 2>0 02>2 0>2 0>2 0>2 2>0 2>0 2>0 0>2 2>0 K0 0>1 01>2 21>0 1>2 12>0 02>1 102>0 02>1 10>1 0>1 1>0 K0 0>2 02>0 2>0 22>2 0>1 20>1 12>2 21>0 02>1 120>1 22>0 K0 0>1 0>1 01>2 21>0 1>0 1>0 2>1 11>0 1>2 20>0 0>2 K0 0>1 10>2 21>0 1>2 1>0 2>0 2>0 2>0 0>2 20>1 1>0 K0 0>2 2>0 0>2 0>2 20>0 0>2 2>0 0>2 00>1 0>1 10>2 K0 0>2 0>2 2>0 0>2 0>2 2>0 2>0 2>0 2>0 2>0 0>2 K0 0>1 1>2 0>1 02>1 2>0 12>0 10>2 01>2 02>0 0>2 02>1 K0 0>1 0>1 1>2 02>1 1>0 01>2 21>2 2>0 02>1 2>2 0>1 K0 0>2 0>2 0>2 02>2 2>0 2>2 02>1 1>0 21>2 02>2 21>0 K0 0>2 0>2 0>1 11>2 2>0 0>1 1>2 2>0 0>1 2>0 2>0 K0 0>2 0>2 02>1 10>2 2>1 1>2 2>0 0>1 0>2 21>0 1>2 K0 0>1 1>0 1>0 1>0 0>2 2>2 0>2 0>2 2>1 2>1 21>0 K0 0>2 0>1 01>2 0>1 2>1 2>0 20>0 0>1 0>1 1>0 0>2 K0 0>2 0>2 2>0 02>2 0>2 20>1 12>0 20>1 0>1 1>0 1>0 K0 0>2 0>1 012>1 21>1 2>1 1>2 1>2 12>0 20>1 12>0 0>1 K0 0>2 0>2 20>0 2>0 2>1 1>2 0>2 1>0 0>2 2>1 2>1 K0 0>1 00>2 20>1 12>0 12>0 2>1 10>2 21>0 0>1 2>1 1>0 K0 0>2 0>2 02>1 0>2 1>2 1>2 1>0 0>2 2>1 12>0 0>1 K0 0>1 1>0 0>1 0>1 1>0 0>1 1>0 10>0 1>0 10>0 0>0 K0 0>1 10>2 2>1 0>2 12>0 0>1 20>1 1>2 01>2 2>1 1>2 K0 0>2 2>0 2>0 2>0 20>0 0>2 20>1 01>2 1>2 12>2 1>1 K0 0>2 2>0 2>0 0>2 2>1 12>0 010>2 2>1';
 const PRESETS = {
   // The minimal trigger from the ARL hevc-manual-stress run: the first P
   // after the FIRST keyframe encodes fine (~25-30 dB); the first P after
@@ -377,6 +394,30 @@ const PRESETS = {
   // The suite's l1t2-emu phase: keyframe + 7 P frames, all refs{0}, writes
   // alternate 1/0. On ARL this decays 17.7 -> 14.5 -> 12.3 dB.
   l1t2emu: [K0, P01, P00, P01, P00, P01, P00, P01],
+  // Third defect class: the ARL 3-slot crash. The failing pattern = the
+  // window from the crash frame back to the nearest keyframe — the suite's
+  // stream frames 815..823 (replayed byte-exact from the 3-slot
+  // hevc-manual-stress run; the crash was at stream frame 823, i.e. the
+  // last frame here). The distinctive frame is the penultimate one:
+  // refs{0,1,0} — a triple reference with slot 0 aliased twice — and the
+  // crash landed on the following plain refs{2}->1 frame (D3D12VEA error
+  // 32, then the GPU encoder wedged: 0x887A0006 DEVICE_HUNG ->
+  // D3D12CreateDevice failed).
+  crashrepro: [
+    K0,                                 // suite frame 815 (K -> slot 0)
+    { key: false, refs: [0], upd: 2 },  // 816
+    { key: false, refs: [2], upd: 0 },  // 817
+    { key: false, refs: [2], upd: 0 },  // 818
+    { key: false, refs: [0], upd: 2 },  // 819
+    { key: false, refs: [2], upd: 1 },  // 820
+    { key: false, refs: [1, 2], upd: 0 },  // 821
+    { key: false, refs: [0, 1, 0], upd: 2 },  // 822: aliased triple ref
+    { key: false, refs: [2], upd: 1 },  // 823 <- the suite crashed here
+  ],
+  // Fidelity check: the FULL 824-frame prefix (0..823) from the same run,
+  // in case the wedge needs the long-run DPB history the 9-frame window
+  // does not carry. Only run if the short pattern does NOT reproduce.
+  crashfull: expandPlan(CRASH_PLAN),
   // Control: the same frame count with the encoder's OWN reference
   // management (no scalabilityMode:'manual', no per-frame refs).
   control: 'control',
@@ -430,7 +471,8 @@ async function runPresetInner(name) {
   const framesEl = document.getElementById('frames');
   framesEl.innerHTML = '';
   const panels = [];
-  if (name === 'minimal' || name === 'slot0self' || name === 'dualref') {
+  if (name === 'minimal' || name === 'slot0self' || name === 'dualref' ||
+      name === 'crashrepro') {
     const head = document.createElement('h3');
     head.className = 'head';
     head.textContent = 'Input vs decoded output (top = source pattern, bottom = decoded frame)';
@@ -521,6 +563,12 @@ async function runPresetInner(name) {
       return;
     }
     log(`manual buffer count: ${bufs.length}`);
+    if ((name === 'crashrepro' || name === 'crashfull') && bufs.length < 3) {
+      log(`this build reports only ${bufs.length} manual buffers (the crash pattern ` +
+        `needs 3 — slot 2 is referenced). The 3-slot cap change is not in this ` +
+        `binary.`, 'frame-bad');
+      return;
+    }
   }
 
   const cvs = new OffscreenCanvas(W, H);
@@ -536,14 +584,39 @@ async function runPresetInner(name) {
           : { referenceBuffers: f.refs.map((r) => bufs[r]), updateBuffer: bufs[f.upd] })
       : (f.key ? { keyFrame: true } : {});
     try { encoder.encode(frame, options); } finally { frame.close(); }
-    if (encodeError) { log(`encode error at frame ${i}: ${encodeError}`, 'frame-bad'); return; }
+    if (encodeError) {
+      log(`encode error at frame ${i}: ${encodeError}`, 'frame-bad');
+      if (name === 'crashrepro' || name === 'crashfull') {
+        showBanner(false,
+          `ENCODER ERROR at frame ${i} — matches the ARL 3-slot crash signature ` +
+          `(the suite's frame 823, after the refs{0,1,0} aliased-triple frame). ` +
+          `On the ARL machine the GPU encoder then wedged: D3D12VEA error 32 -> ` +
+          `0x887A0006 DEVICE_HUNG -> D3D12CreateDevice failed. ` +
+          `Save chrome_debug.log for the driver report.`);
+      }
+      return;
+    }
   }
   try { await encoder.flush(); } catch (e) {
     log('flush failed: ' + e, 'frame-bad');
+    if (name === 'crashrepro' || name === 'crashfull') {
+      showBanner(false,
+        `FLUSH failed: ${e} — the GPU encoder wedged, matching the ARL 3-slot ` +
+        `crash (D3D12VEA error 32 -> 0x887A0006 DEVICE_HUNG). ` +
+        `Save chrome_debug.log for the driver report.`);
+    }
     return;
   }
   encoder.close();
-  if (encodeError) { log('encoder error: ' + encodeError, 'frame-bad'); return; }
+  if (encodeError) {
+    log('encoder error: ' + encodeError, 'frame-bad');
+    if (name === 'crashrepro' || name === 'crashfull') {
+      showBanner(false,
+        `ENCODER ERROR: ${encodeError} — matches the ARL 3-slot crash signature. ` +
+        `Save chrome_debug.log for the driver report.`);
+    }
+    return;
+  }
   log(`encoded ${chunks.length} chunks`, 'run');
   lastChunks = chunks;
   lastPresetName = name;
@@ -610,6 +683,13 @@ async function runPresetInner(name) {
   const verdicts = [];
   results.sort((a, b) => a.timestamp - b.timestamp);
   for (let i = 0; i < results.length; i++) {
+    // The full 824-frame replay only needs per-frame PSNR for the crash
+    // window (the last 9 frames); computing it for every frame takes
+    // minutes of canvas readback for no verdict value.
+    if (name === 'crashfull' && i < results.length - 9) {
+      results[i].close();
+      continue;
+    }
     const q = psnrMae(results[i], i);
     const f = frames[i];
     const desc = manual
@@ -683,6 +763,16 @@ async function runPresetInner(name) {
       broken === 0
         ? 'l1t2-emu phase healthy on this GPU/driver.'
         : `REPRODUCED: ${broken}/7 P frames below the floor (${ps.map((p) => p.toFixed(1)).join(', ')} dB) — the 17.7 -> 14.5 -> 12.3 decay shape from the ARL run.`);
+  } else if (name === 'crashrepro' || name === 'crashfull') {
+    // Reaching here means the encode completed WITHOUT an encoder error
+    // (an error would have returned earlier with the crash banner).
+    const ps = verdicts.slice(1).map((v) => v.q.psnrDb);
+    const detail = name === 'crashfull'
+      ? `Crash-window P-frame PSNRs: ${ps.map((p) => p.toFixed(1)).join(', ')} dB.`
+      : `P-frame PSNRs: ${ps.map((p) => p.toFixed(1)).join(', ')} dB.`;
+    showBanner(true,
+      `Crash NOT reproduced on this driver: the encode completed without an ` +
+      `encoder error (no GPU wedge). ${detail}`);
   }
 }
 
