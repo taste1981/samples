@@ -57,10 +57,13 @@ const showBanner = (ok, text) => {
 };
 
 const W = 1280, H = 720, FPS = 30, BITRATE = 4_000_000;
-// Bare registered codec string (the CI suite's form). The container-prefixed
+// Bare registered codec strings (the CI suite's form). The container-prefixed
 // form ('video/mp4;codecs=hvc1.1.6.L120.90') is rejected by
 // isConfigSupported in Chrome 162.
 const CODEC = 'hvc1.1.6.L120.90';
+// The D3D12 encoder outputs Annex B (start codes, in-band parameter sets).
+// The decoder string says so explicitly (hev1 = Annex B; hvc1 = length-prefixed).
+const DECODE_CODEC = 'hev1.1.6.L120.90';
 
 // ---- The test pattern (same as the CI suite's drawPattern): three 16-px
 // vertical bars moving 5 px/frame over a dithered gradient (period 64),
@@ -257,16 +260,44 @@ async function runPreset(name) {
   const results = [];
   let decodeError = null;
   const dcfg = {
-    codec: CODEC,
+    codec: DECODE_CODEC,
+    codedWidth: W,
+    codedHeight: H,
     hardwareAcceleration: 'prefer-hardware',
-    ...(manual ? {} : {}),
+    optimizeForLatency: false,
   };
   let dSupported = false;
   try { dSupported = (await VideoDecoder.isConfigSupported(dcfg)).supported; } catch (e) {}
   if (!dSupported) { log('decoder config unsupported', 'frame-bad'); return; }
   decoder.configure(dcfg);
   chunks.sort((a, b) => a.timestamp - b.timestamp);
-  for (const c of chunks) decoder.decode(c);
+  // First-chunk forensics: print the size and the first bytes of the
+  // keyframe (Annex B HEVC starts 00 00 00 01 40 01 for the VPS).
+  {
+    const c = chunks[0];
+    const data = new Uint8Array(c.byteLength);
+    c.copyTo(data);
+    const hex = Array.from(data.slice(0, 16)).map((b) => b.toString(16).padStart(2, '0')).join(' ');
+    log(`first chunk: ${c.byteLength} bytes, type=${c.type}, head=${hex}`, 'run');
+  }
+  // Re-wrap the chunks like the CI suite does (fresh EncodedVideoChunk with
+  // copied data — decode must not depend on the encoder's chunk lifetime).
+  const decChunks = chunks.map((c) => {
+    const data = new Uint8Array(c.byteLength);
+    c.copyTo(data);
+    return new EncodedVideoChunk({
+      type: c.type,
+      timestamp: c.timestamp,
+      duration: c.duration,
+      data,
+    });
+  });
+  try {
+    for (const c of decChunks) decoder.decode(c);
+  } catch (e) {
+    log('decoder.decode failed: ' + e, 'frame-bad');
+    return;
+  }
   try { await decoder.flush(); } catch (e) { log('decoder flush failed: ' + e, 'frame-bad'); return; }
   decoder.close();
   if (decodeError) { log('decoder error: ' + decodeError, 'frame-bad'); return; }
