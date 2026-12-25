@@ -33,13 +33,15 @@ builds. Add `--enable-logging --log-file=%TEMP%\chrome_d3d12_enc.log
 error` lines are relevant; the defect is expected to be silent).
 
 Presets: minimal trigger (K→0, P refs{0}→1, K→0, P refs{0}→1 — the first P
-healthy, the second P ~17 dB), minimal×3, the CI suite's l1t2-emu phase
-(the 17.7 → 14.5 → 12.3 dB decay), a single-keyframe chain control (isolates
-the second keyframe as the trigger) and a no-manual-refs control (isolates
-the manual reference path). Notation: `refs{a,b}` = predict from DPB slot(s)
-a,b; `->n` = write the new picture into DPB slot n. The page decodes the
-stream in-page and scores each frame against its regenerated source (the CI
-suite's 5-px/frame bar pattern, so numbers compare directly).
+healthy, the second P ~17 dB), minimal×3, a slot-0 self-reference control
+(same 4-frame shape with every P updating slot 0 — isolates the second DPB
+slot as the trigger), the CI suite's l1t2-emu phase (the 17.7 → 14.5 → 12.3
+dB decay), a single-keyframe chain control (isolates the second keyframe as
+the trigger) and a no-manual-refs control (isolates the manual reference
+path). Notation: `refs{a,b}` = predict from DPB slot(s) a,b; `->n` = write
+the new picture into DPB slot n. The page decodes the stream in-page and
+scores each frame against its regenerated source (the CI suite's 5-px/frame
+bar pattern, so numbers compare directly).
 
 Expected: Arrow Lake (seen on Arc 140T, Chrome 162). Other vendors report
 "not reproduced" — NVIDIA (TU116, RTX 5090) encodes the same plans

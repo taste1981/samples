@@ -32,6 +32,7 @@ then open this page and pick a preset.
 <p>
 <button onclick="runPreset('minimal')">minimal trigger (4 frames)</button>
 <button onclick="runPreset('minimal3x')">minimal x3</button>
+<button onclick="runPreset('slot0self')">slot0 self-ref control (4 frames)</button>
 <button onclick="runPreset('singleK')">single keyframe chain (control)</button>
 <button onclick="runPreset('l1t2emu')">l1t2-emu phase (8 frames)</button>
 <button onclick="runPreset('control')">no manual refs (control)</button>
@@ -350,6 +351,12 @@ const PRESETS = {
   // vectors).
   minimal: [K0, P01, K0, P01],
   minimal3x: [K0, P01, K0, P01, K0, P01, K0, P01],
+  // Control: the same 4-frame shape, but every P frame updates slot 0
+  // (self-reference into the keyframe's slot). Slot 1 is never touched
+  // after being written, so the suspected stranded-slot-1 bookkeeping
+  // cannot fire. Healthy on all drivers isolates the trigger to the
+  // second slot.
+  slot0self: [K0, P00, K0, P00],
   // Control: one keyframe then a chain of P frames, all referencing slot 0
   // with alternating writes — no second keyframe. Expects every frame good.
   singleK: [K0, P01, P00, P01, P00, P01, P00, P01],
@@ -405,7 +412,7 @@ async function runPresetInner(name) {
   const framesEl = document.getElementById('frames');
   framesEl.innerHTML = '';
   const panels = [];
-  if (name === 'minimal') {
+  if (name === 'minimal' || name === 'slot0self') {
     const head = document.createElement('h3');
     head.className = 'head';
     head.textContent = 'Input vs decoded output (top = source pattern, bottom = decoded frame)';
@@ -623,6 +630,12 @@ async function runPresetInner(name) {
     } else {
       showBanner(true, 'NOT reproduced: frame quality stayed healthy (' + bad + ' broken P frames).');
     }
+  } else if (name === 'slot0self') {
+    const bad = verdicts.filter((v) => !v.key && v.q.psnrDb < 20).length;
+    showBanner(bad === 0,
+      bad === 0
+        ? 'Control OK: slot-0 self-referencing P frames stay healthy after the second keyframe — the defect needs the P frame to write the OTHER DPB slot.'
+        : 'Unexpected: even slot-0 self-refs break after the second keyframe — the trigger is broader than the slot-1 bookkeeping.');
   } else if (name === 'singleK') {
     const bad = verdicts.filter((v) => !v.key && v.q.psnrDb < 20).length;
     showBanner(bad === 0,
