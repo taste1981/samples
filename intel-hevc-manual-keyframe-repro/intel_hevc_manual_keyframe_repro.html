@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Intel HEVC manual-ref wrong-prediction repro (D3D12 VEA)</title>
+<title>Intel HEVC manual-ref suspected-wrong-prediction repro (D3D12 VEA)</title>
 <style>
   body { font-family: Consolas, monospace; background: #111; color: #ddd; margin: 0; padding: 16px; }
   #banner { padding: 12px 16px; border-radius: 6px; font-weight: bold; margin-bottom: 12px; display: none; }
@@ -20,7 +20,7 @@
 </style>
 </head>
 <body>
-<h3 class="head">Intel HEVC manual-reference wrong prediction — D3D12 VEA repro</h3>
+<h3 class="head">Intel HEVC manual-reference suspected wrong prediction — D3D12 VEA repro</h3>
 <p>
 Run with Chrome (Canary &gt;= 159) launched like this (WebCodecs manual reference
 control needs the experimental runtime feature; --no-sandbox lets the GPU
@@ -322,7 +322,8 @@ const K0 = { key: true, refs: [], upd: 0 };
 const PRESETS = {
   // The minimal trigger from the ARL hevc-manual-stress run: the first P
   // after the FIRST keyframe encodes fine (~25-30 dB); the first P after
-  // the SECOND keyframe is predicted wrong (~17-18 dB, no motion vectors).
+  // the SECOND keyframe is suspected wrong-predicted (~17-18 dB, no motion
+  // vectors).
   minimal: [K0, P01, K0, P01],
   minimal3x: [K0, P01, K0, P01, K0, P01, K0, P01],
   // Control: one keyframe then a chain of P frames, all referencing slot 0
@@ -577,7 +578,7 @@ async function runPresetInner(name) {
     const bad = verdicts.filter((v) => !v.key && v.q.psnrDb < 20).length;
     if (verdicts[0].q.psnrDb >= 24 && firstP && firstP.q.psnrDb >= 24 &&
         afterK2 && afterK2.q.psnrDb < 20) {
-      showBanner(false, 'REPRODUCED: first P after the first keyframe is healthy, first P after the second keyframe predicts from the wrong picture (' + afterK2.q.psnrDb.toFixed(1) + ' dB).');
+      showBanner(false, 'REPRODUCED: first P after the first keyframe is healthy, the P after the second keyframe shows a suspected wrong prediction (' + afterK2.q.psnrDb.toFixed(1) + ' dB).');
     } else {
       showBanner(true, 'NOT reproduced: frame quality stayed healthy (' + bad + ' broken P frames).');
     }

@@ -1,16 +1,17 @@
-# D3D12 HEVC manual reference — post-keyframe wrong-prediction repro (Intel)
+# D3D12 HEVC manual reference — post-keyframe suspected-wrong-prediction repro (Intel)
 
 Reproduces an Intel driver defect in the D3D12 HEVC encoder's manual
 reference buffer control path (WebCodecs `scalabilityMode: 'manual'` +
 `referenceBuffers`/`updateBuffer`).
 
 **The defect.** On Arrow Lake (Arc 140T iGPU), every inter frame after the
-first keyframe is encoded from the wrong picture: the decoded output matches
-a zero-motion copy of the *last keyframe*, regardless of the requested
-reference list (12–18 dB against the source, keyframes themselves ~31 dB).
-The first P frame after the *first* keyframe is healthy — the second
-keyframe breaks the mapping, and every later P frame silently mispredicts.
-No D3D12VEA error lines are emitted (silent wrong prediction).
+first keyframe is suspected to be encoded from the wrong picture: the decoded
+output matches a zero-motion copy of the *last keyframe*, regardless of the
+requested reference list (12–18 dB against the source, keyframes themselves
+~31 dB). The first P frame after the *first* keyframe is healthy — the
+second keyframe breaks the mapping, and every later P frame silently
+mispredicts. No D3D12VEA error lines are emitted (silent suspected wrong
+prediction).
 
 Chromium signals the full DPB in the picture's reference descriptors across
 keyframes; the driver-side suspect is the DDI recycle-table reset on IDR
