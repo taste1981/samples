@@ -137,6 +137,178 @@ function psnrMae(frame, frameIndex) {
   };
 }
 
+// ---- Per-frame QP parsed from the Annex B bitstream (CBR: the driver's
+// QP is only signaled in the bitstream, as 26 + init_qp_minus26 (PPS) +
+// slice_qp_delta (slice header)). -----------------------------------------
+function removeEB(bytes) {
+  const out = [];
+  let z = 0;
+  for (let k = 0; k < bytes.length; k++) {
+    if (z >= 2 && bytes[k] === 3) { z = 0; continue; }
+    out.push(bytes[k]);
+    z = bytes[k] === 0 ? z + 1 : 0;
+  }
+  return out;
+}
+class Bits {
+  constructor(d) { this.d = d; this.p = 0; }
+  u(n) {
+    let v = 0;
+    for (let k = 0; k < n; k++) {
+      if (this.p >= this.d.length * 8) throw new Error('EOF');
+      v = (v << 1) | ((this.d[this.p >> 3] >> (7 - (this.p & 7))) & 1);
+      this.p++;
+    }
+    return v;
+  }
+  ue() { let z = 0; while (this.u(1) === 0) z++; return z === 0 ? 0 : (1 << z) - 1 + this.u(z); }
+  se() { const v = this.ue(); return v & 1 ? (v + 1) / 2 : -(v / 2); }
+}
+function splitNals(bytes) {
+  const nals = [];
+  let i = 0;
+  while (i < bytes.length - 3) {
+    if (bytes[i] === 0 && bytes[i + 1] === 0 &&
+        (bytes[i + 2] === 1 || (bytes[i + 2] === 0 && bytes[i + 3] === 1))) {
+      const len = bytes[i + 2] === 1 ? 3 : 4;
+      let j = i + len;
+      const start = j;
+      while (j < bytes.length - 3 &&
+             !(bytes[j] === 0 && bytes[j + 1] === 0 &&
+               (bytes[j + 2] === 1 || (bytes[j + 2] === 0 && bytes[j + 3] === 1)))) j++;
+      const raw = bytes.subarray(start, j);
+      if (raw.length >= 2) {
+        nals.push({ type: (raw[0] >> 1) & 0x3f, rbsp: removeEB(raw).slice(2) });
+      }
+      i = j;
+    } else i++;
+  }
+  return nals;
+}
+// SPS facts the slice walk needs. Tries the two known PTL layouts.
+function parseSpsFacts(chunk) {
+  for (const n of splitNals(chunk)) {
+    if (n.type !== 33) continue;
+    for (const subLayerBits of [0, 16]) {
+      try {
+        const br = new Bits(n.rbsp);
+        br.u(4); const maxSub = br.u(3); br.u(1);
+        br.u(2); br.u(1); br.u(5); br.u(32); br.u(4); br.u(44); br.u(8);
+        if (subLayerBits) { for (let i = 0; i < maxSub; i++) br.u(1); for (let i = maxSub; i < 8; i++) br.u(2); }
+        br.ue(); const chroma = br.ue(); if (chroma === 3) br.u(1);
+        br.ue(); br.ue();
+        if (br.u(1)) { br.ue(); br.ue(); br.ue(); br.ue(); }
+        br.ue(); br.ue();
+        const pocLsbBits = br.ue() + 4;
+        const subOrder = br.u(1);
+        for (let i = subOrder ? 0 : maxSub; i <= maxSub; i++) { br.ue(); br.ue(); br.ue(); }
+        br.ue(); br.ue(); br.ue(); br.ue(); br.ue(); br.ue();
+        if (br.u(1)) {
+          if (br.u(1)) return null; // scaling lists: bail out, not needed here
+        }
+        const amp = br.u(1);
+        const sao = br.u(1);
+        if (br.u(1)) return null; // pcm: bail
+        const numSets = br.ue();
+        for (let s = 0; s < numSets; s++) return null; // SPS-level sets: bail
+        const ltrPresent = br.u(1);
+        const temporalMvp = br.u(1);
+        return { pocLsbBits, sao, temporalMvp, ltrPresent };
+      } catch (e) { /* try the other layout */ }
+    }
+  }
+  return null;
+}
+// PPS: init_qp_minus26 + weighted_pred_flag (the delegate writes one PPS in
+// the first keyframe chunk).
+function parsePps(chunk) {
+  for (const n of splitNals(chunk)) {
+    if (n.type !== 34) continue;
+    try {
+      const br = new Bits(n.rbsp);
+      br.ue(); br.ue();          // pps id, sps id
+      br.u(1); br.u(1);          // dependent_slice_segments, output_flag
+      br.u(3);                   // num_extra_slice_header_bits
+      br.u(1);                   // sign_data_hiding
+      br.u(1);                   // cabac_init
+      br.ue(); br.ue();          // num_ref_idx defaults
+      const initQpMinus26 = br.se();
+      br.u(1);                   // constrained_intra_pred
+      br.u(1);                   // transform_skip
+      const cuQpDelta = br.u(1);
+      if (cuQpDelta) br.ue();    // diff_cu_qp_delta_depth
+      br.se(); br.se();          // cb/cr qp offsets
+      br.u(1);                   // chroma offsets present
+      const weightedPred = br.u(1);
+      return { initQpMinus26, weightedPred };
+    } catch (e) { return null; }
+  }
+  return null;
+}
+// Slice header walk to slice_qp_delta. The empirically verified layout of
+// the D3D12 delegate streams: first(1) [+no_output for IRAP] + pps ue + the
+// PPS num_extra bits (0 here) + pocLsb + [sps_flag + empty inline RPS for
+// IRAP | inline RPS for P].
+function parseSliceQpDelta(n, sps) {
+  const br = new Bits(n.rbsp);
+  const irap = n.type >= 16 && n.type <= 23;
+  if (br.u(1) !== 1) return null;   // first slice segment only
+  if (irap) br.u(1);                // no_output_of_prior_pics_flag
+  br.ue();                          // slice_pic_parameter_set_id
+  br.u(sps.pocLsbBits);             // slice_pic_order_cnt_lsb
+  const readRps = () => {
+    br.u(1);                        // inter_ref_pic_set_prediction_flag
+    const nNeg = br.ue();
+    for (let j = 0; j < nNeg; j++) { br.ue(); br.u(1); }
+    const nPos = br.ue();
+    for (let j = 0; j < nPos; j++) { br.ue(); br.u(1); }
+    if (sps.ltrPresent) {
+      const nLt = br.ue();
+      for (let j = 0; j < nLt; j++) { br.u(sps.pocLsbBits); br.u(1); if (br.u(1)) br.ue(); }
+    }
+  };
+  if (irap) {
+    const spsFlag = br.u(1);
+    if (spsFlag) return null;       // no SPS-level sets in these streams
+    readRps();
+  } else {
+    readRps();
+  }
+  if (sps.temporalMvp) br.u(1);
+  if (sps.sao) br.u(1);             // slice_sao_luma_flag
+  if (sps.sao) br.u(1);             // slice_sao_chroma_flag
+  if (br.u(1)) br.ue();             // num_ref_idx_active_override
+  br.ue();                          // five_minus_max_num_merge_cand
+  return br.se();                   // slice_qp_delta
+}
+function extractPerFrameQp(chunks) {
+  const ordered = [...chunks].sort((a, b) => a.timestamp - b.timestamp);
+  const firstKey = ordered.find((c) => c.type === 'key');
+  if (!firstKey) return null;
+  const bytes = (c) => {
+    const d = new Uint8Array(c.byteLength);
+    c.copyTo(d);
+    return d;
+  };
+  const firstBytes = bytes(firstKey);
+  const sps = parseSpsFacts(firstBytes);
+  const pps = parsePps(firstBytes);
+  if (!sps || !pps || pps.weightedPred) return null;
+  const qps = [];
+  for (let i = 0; i < ordered.length; i++) {
+    let delta = 0;
+    try {
+      for (const n of splitNals(bytes(ordered[i]))) {
+        if (n.type > 21) continue;
+        const d = parseSliceQpDelta(n, sps);
+        if (d !== null) { delta = d; break; }
+      }
+    } catch (e) { /* leave delta 0 */ }
+    qps.push(26 + pps.initQpMinus26 + delta);
+  }
+  return qps;
+}
+
 // ---- Frame plans. Entries: {key, refs:[], upd:N} — buffer ids are the
 // WebCodecs manual-mode buffer ids. --------------------------------------
 const P01 = { key: false, refs: [0], upd: 1 };   // predict from 0, write 1
@@ -305,6 +477,14 @@ async function runPresetInner(name) {
   if (encodeError) { log('encoder error: ' + encodeError, 'frame-bad'); return; }
   log(`encoded ${chunks.length} chunks`, 'run');
 
+  // Per-frame QP from the bitstream (CBR — the QP is only in the stream).
+  const perFrameQp = extractPerFrameQp(chunks);
+  if (perFrameQp) {
+    log(`per-frame QP: ${perFrameQp.map((q) => q.toFixed(0)).join(', ')}`, 'run');
+  } else {
+    log('per-frame QP: not available (bitstream parse failed)', 'run');
+  }
+
   // Decode back and compare each frame against the regenerated pattern.
   const decoder = new VideoDecoder({
     output: (f) => results.push(f),
@@ -365,8 +545,9 @@ async function runPresetInner(name) {
       : (f.key ? 'K (auto refs)' : 'P (auto refs)');
     const good = q.psnrDb >= 24;
     verdicts.push({ i, q, good, desc });
+    const qpTxt = perFrameQp ? `  QP ${perFrameQp[i].toFixed(0)}` : '';
     log(
-      `frame ${String(i).padStart(2)}  ${desc.padEnd(18)}  PSNR ${q.psnrDb.toFixed(2).padStart(6)} dB  MAE ${q.mae.toFixed(1).padStart(6)}` +
+      `frame ${String(i).padStart(2)}  ${desc.padEnd(18)}  PSNR ${q.psnrDb.toFixed(2).padStart(6)} dB  MAE ${q.mae.toFixed(1).padStart(6)}` + qpTxt +
       (good ? '' : '   <-- below floor'),
       f.key ? 'frame-key' : (good ? 'frame-good' : 'frame-bad'),
     );
@@ -376,7 +557,7 @@ async function runPresetInner(name) {
       panels[i].cout.getContext('2d').drawImage(
         results[i], 0, 0, panels[i].cout.width, panels[i].cout.height);
       panels[i].label.textContent =
-        `frame ${i} ${desc}  PSNR ${q.psnrDb.toFixed(2)} dB  MAE ${q.mae.toFixed(1)}`;
+        `frame ${i} ${desc}  PSNR ${q.psnrDb.toFixed(2)} dB  MAE ${q.mae.toFixed(1)}` + qpTxt;
       panels[i].label.style.color = good ? '#8f8' : '#f88';
     }
     results[i].close();
