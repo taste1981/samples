@@ -23,9 +23,10 @@
 <h3 class="head">Intel HEVC manual-reference wrong prediction — D3D12 VEA repro</h3>
 <p>
 Run with Chrome (Canary &gt;= 159) launched like this (WebCodecs manual reference
-control needs the experimental runtime feature; the log file captures the
+control needs the experimental runtime feature; --no-sandbox lets the GPU
+process load unsigned/in-development drivers; the log file captures the
 GPU-process D3D12VEA lines):<br>
-<span style="color:#9cf">chrome.exe --enable-experimental-web-platform-features --enable-logging --log-file=%TEMP%\chrome_d3d12_enc.log --vmodule=*d3d12*=2</span>
+<span style="color:#9cf">chrome.exe --enable-experimental-web-platform-features --no-sandbox --enable-logging --log-file=%TEMP%\chrome_d3d12_enc.log --vmodule=*d3d12*=2</span>
 then open this page. When the run is done, grep the log for
 <b style="color:#f88">error</b> lines next to <b>d3d12_video_encode</b> and attach
 them with the report.
@@ -57,13 +58,10 @@ const showBanner = (ok, text) => {
 };
 
 const W = 1280, H = 720, FPS = 30, BITRATE = 4_000_000;
-// Bare registered codec strings (the CI suite's form). The container-prefixed
+// Bare registered codec string (the CI suite's form). The container-prefixed
 // form ('video/mp4;codecs=hvc1.1.6.L120.90') is rejected by
 // isConfigSupported in Chrome 162.
 const CODEC = 'hvc1.1.6.L120.90';
-// The D3D12 encoder outputs Annex B (start codes, in-band parameter sets).
-// The decoder string says so explicitly (hev1 = Annex B; hvc1 = length-prefixed).
-const DECODE_CODEC = 'hev1.1.6.L120.90';
 
 // ---- The test pattern (same as the CI suite's drawPattern): three 16-px
 // vertical bars moving 5 px/frame over a dithered gradient (period 64),
@@ -198,8 +196,14 @@ async function runPreset(name) {
     height: H,
     bitrate: BITRATE,
     framerate: FPS,
+    bitrateMode: 'constant',
     latencyMode: 'quality',
     hardwareAcceleration: 'prefer-hardware',
+    // Annex B bitstream format (start codes + in-band VPS/SPS/PPS) — the
+    // CI suite's setting. Without it the encoder emits length-prefixed
+    // ("hevc format") NAL units without parameter sets, which the in-page
+    // decoder cannot decode without a description.
+    hevc: { format: 'annexb' },
     ...(manual ? { scalabilityMode: 'manual' } : {}),
   };
   let supported = false;
@@ -232,13 +236,14 @@ async function runPreset(name) {
 
   const cvs = new OffscreenCanvas(W, H);
   const ctx = cvs.getContext('2d');
+  const frameDurUs = Math.round(1e6 / FPS);
   for (let i = 0; i < frames.length; i++) {
     const f = frames[i];
     drawPattern(ctx, i);
-    const frame = new VideoFrame(cvs, { timestamp: i * 1000, duration: Math.round(1e6 / FPS) });
+    const frame = new VideoFrame(cvs, { timestamp: i * frameDurUs, duration: frameDurUs });
     const options = manual
       ? (f.key
-          ? { keyFrame: true, updateBuffer: bufs[f.upd] }
+          ? { keyFrame: true, referenceBuffers: [], updateBuffer: bufs[f.upd] }
           : { referenceBuffers: f.refs.map((r) => bufs[r]), updateBuffer: bufs[f.upd] })
       : (f.key ? { keyFrame: true } : {});
     try { encoder.encode(frame, options); } finally { frame.close(); }
@@ -260,7 +265,7 @@ async function runPreset(name) {
   const results = [];
   let decodeError = null;
   const dcfg = {
-    codec: DECODE_CODEC,
+    codec: CODEC,
     codedWidth: W,
     codedHeight: H,
     hardwareAcceleration: 'prefer-hardware',
